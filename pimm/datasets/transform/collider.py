@@ -1,10 +1,12 @@
 """Transforms for collider tracker events (see ``pimm/datasets/colliderml.py``)."""
 
 import numpy as np
+from scipy.optimize import linear_sum_assignment
+from scipy.spatial.distance import cdist
 
 from .common import TRANSFORMS, index_operator
 
-__all__ = ["PhiWedgeCrop", "ParticleTrackParams", "Standardize"]
+__all__ = ["PhiWedgeCrop", "ParticleTrackParams", "Standardize", "PairedNoise"]
 
 _PARTICLE_KEYS = (
     "particle_momentum",
@@ -137,4 +139,37 @@ class Standardize:
 
     def __call__(self, data_dict):
         data_dict[self.key] = (data_dict[self.key] - self.center) / self.scale
+        return data_dict
+
+
+@TRANSFORMS.register_module()
+class PairedNoise:
+    """Standard normal noise, paired with the rows of a set by optimal transport.
+
+    Draws one noise vector per row of ``data_dict[key]`` and orders them so the
+    summed squared distance between each row and its noise vector is minimal.
+    A flow model that moves each element from its paired noise vector learns
+    short paths that do not cross, instead of averaging over every way to
+    assign noise to elements. The noise vectors are still an i.i.d. normal
+    set, so sampling starts from plain noise as before. Run it on standardised
+    arrays, where unit noise has the scale of the data.
+
+    Args:
+        key: Key of the ``(N, C)`` array to pair noise with.
+        out_key: Key for the ``(N, C)`` noise; row ``i`` belongs to row ``i``.
+    """
+
+    def __init__(self, key, out_key):
+        self.key = key
+        self.out_key = out_key
+
+    def __call__(self, data_dict):
+        points = data_dict[self.key]
+        noise = np.random.standard_normal(points.shape).astype(np.float32)
+        if len(points) > 1:
+            rows, cols = linear_sum_assignment(cdist(noise, points, "sqeuclidean"))
+            paired = np.empty_like(noise)
+            paired[cols] = noise[rows]
+            noise = paired
+        data_dict[self.out_key] = noise
         return data_dict

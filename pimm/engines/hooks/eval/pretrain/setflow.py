@@ -20,6 +20,11 @@ def _chamfer(a, b):
     return 0.5 * (distance.min(dim=0).values.mean() + distance.min(dim=1).values.mean())
 
 
+def _nearest(a, b):
+    """Mean distance from each point of ``a`` to its nearest point of ``b``."""
+    return torch.cdist(a, b).min(dim=1).values.mean()
+
+
 def _matched_abs_error(a, b, scale):
     """Sum over optimally matched rows of ``|a - b| * scale``, and the match count."""
     rows, cols = linear_sum_assignment(torch.cdist(a, b).cpu().numpy())
@@ -39,11 +44,15 @@ class SetFlowEvaluator(HookBase):
     - ``val/sim_chamfer``, ``val/uncond_chamfer``: Chamfer distance between
       generated and true hits of a sample (hits given particles, and
       unconditional), in the units of ``hit_scale``.
+    - ``val/sim_track_dist``, ``val/uncond_track_dist``: mean distance from a
+      true hit of a context particle (``instance_particle >= 0``) to the
+      nearest generated hit. Only the ``sim`` task is told about these
+      particles, so it should beat the unconditional value.
     - ``val/recon_mae_<name>``: mean absolute error of the first
       ``len(particle_names)`` particle columns, after matching generated to
       true particles one to one.
-    - ``val/ref_chamfer``, ``val/ref_mae_<name>``: the same metrics between the
-      truth of one sample and the truth of another. A generator that ignores
+    - ``val/ref_chamfer``, ``val/ref_track_dist``, ``val/ref_mae_<name>``: the
+      same metrics between the truth of one sample and the truth of another. A generator that ignores
       its context scores about this; conditioning should do better.
 
     Publishes the negative mean task loss as the checkpoint-selection metric.
@@ -114,11 +123,21 @@ class SetFlowEvaluator(HookBase):
         true_particles = split(batch["particle"][:, :columns], batch["particle_offset"])
         sample_kwargs = dict(num_steps=self.num_steps, sampler=self.sampler, generator=generator)
 
+        # Hits left by the particles that the ``sim`` task conditions on.
+        if "instance_particle" in batch:
+            owned = split(batch["instance_particle"][:, 0] >= 0, batch["offset"])
+            track_hits = [true[flag.bool()] for true, flag in zip(true_hits, owned)]
+        else:
+            track_hits = [true[:0] for true in true_hits]
+
         for task in ("sim", "uncond"):
             generated = model.sample(batch, task, **sample_kwargs)["hit"]
-            for true, fake in zip(true_hits, split(generated * hit_scale, batch["offset"])):
+            fake_hits = split(generated * hit_scale, batch["offset"])
+            for true, track, fake in zip(true_hits, track_hits, fake_hits):
                 if len(true) > 0:
                     add(f"{task}_chamfer", _chamfer(fake, true).item())
+                if len(track) > 0:
+                    add(f"{task}_track_dist", _nearest(track, fake).item())
 
         generated = model.sample(batch, "recon", **sample_kwargs)["particle"][:, :columns]
         for true, fake in zip(true_particles, split(generated, batch["particle_offset"])):
@@ -132,6 +151,8 @@ class SetFlowEvaluator(HookBase):
                 continue
             if len(true_hits[index]) > 0 and len(true_hits[other]) > 0:
                 add("ref_chamfer", _chamfer(true_hits[other], true_hits[index]).item())
+            if len(track_hits[index]) > 0 and len(true_hits[other]) > 0:
+                add("ref_track_dist", _nearest(track_hits[index], true_hits[other]).item())
             if len(true_particles[index]) > 0 and len(true_particles[other]) > 0:
                 add(
                     "ref_mae",

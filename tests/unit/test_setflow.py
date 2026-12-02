@@ -10,9 +10,16 @@ import pyarrow.parquet as pq  # noqa: E402
 
 from pimm.datasets import build_dataset, collate_fn  # noqa: E402
 from pimm.datasets.colliderml import DATASET_DIR  # noqa: E402
-from pimm.datasets.transform.collider import PhiWedgeCrop  # noqa: E402
+from pimm.datasets.transform.collider import PairedNoise, PhiWedgeCrop  # noqa: E402
 from pimm.models import build_model  # noqa: E402
-from pimm.models.setflow.setflow_v1m1 import CONTEXT, TARGET, TASKS  # noqa: E402
+from pimm.models.setflow.setflow_v1m1 import (  # noqa: E402
+    CONTEXT,
+    MASK,
+    RECON,
+    SIM,
+    TARGET,
+    TASKS,
+)
 
 WIDTH = math.pi / 2
 TRANSFORM = [
@@ -162,9 +169,38 @@ def _toy_model(**kwargs):
     return model
 
 
+def test_hit_rank_orders_each_role_of_each_sample():
+    model = _toy_model(hit_order="hilbert")
+    batch = _toy_batch()
+    hit, _, hit_batch, particle_batch, size = model._unpack(batch)
+    task = torch.tensor([RECON, MASK, SIM])
+    generator = torch.Generator().manual_seed(0)
+    hit_role, _ = model._roles(task, hit, hit_batch, particle_batch, size, generator)
+    rank = model._hit_rank(hit, hit_batch, hit_role, size)
+
+    assert len(hit_role[hit_batch == 1].unique()) == 2  # the masked sample has both roles
+    for sample in range(size):
+        for role in (CONTEXT, TARGET):
+            group = (hit_batch == sample) & (hit_role == role)
+            count = int(group.sum())
+            if count == 0:
+                continue
+            # Ranks of a group are (k + 0.5) / n, whatever the hits are.
+            expected = (torch.arange(count) + 0.5) / count
+            torch.testing.assert_close(rank[group].sort().values, expected)
+
+    # One axis at a time, a curve through the origin's octant keeps the order.
+    line = torch.zeros(5, 3)
+    line[:, 0] = torch.tensor([0.9, 0.1, 0.5, 0.3, 0.7])
+    zeros = torch.zeros(5, dtype=torch.long)
+    rank = _toy_model(hit_order="z")._hit_rank(line, zeros, zeros + TARGET, 1)
+    assert torch.equal(rank.argsort(), line[:, 0].argsort())
+
+
 @pytest.mark.parametrize("task", [None, *TASKS])
-def test_every_task_trains_every_parameter(task):
-    model = _toy_model()
+@pytest.mark.parametrize("hit_order", [None, "hilbert"])
+def test_every_task_trains_every_parameter(task, hit_order):
+    model = _toy_model(hit_order=hit_order)
     output = model(_toy_batch(), task=task)
     assert torch.isfinite(output["loss"])
     output["loss"].backward()
@@ -173,6 +209,40 @@ def test_every_task_trains_every_parameter(task):
     assert all(p.grad is not None for p in model.parameters())
     if task is not None:
         assert f"loss_{task}" in output
+
+
+def test_paired_noise_reorders_plain_noise():
+    points = np.random.default_rng(0).normal(size=(40, 3)).astype(np.float32)
+    np.random.seed(1)
+    paired = PairedNoise(key="coord", out_key="noise")({"coord": points})["noise"]
+    np.random.seed(1)
+    plain = np.random.standard_normal(points.shape).astype(np.float32)
+    # The same noise vectors, in an order that brings them closer to the points.
+    np.testing.assert_array_equal(np.sort(paired, axis=0), np.sort(plain, axis=0))
+    assert ((paired - points) ** 2).sum() < 0.5 * ((plain - points) ** 2).sum()
+
+    empty = PairedNoise(key="coord", out_key="noise")({"coord": points[:0]})["noise"]
+    assert empty.shape == (0, 3)
+
+
+def test_model_uses_paired_noise_except_for_masking():
+    model = _toy_model().eval()
+    batch = _toy_batch()
+
+    def loss(task, seed):
+        noise = torch.Generator().manual_seed(seed)
+        data = dict(
+            batch,
+            hit_noise=torch.randn(batch["feat"].shape, generator=noise),
+            particle_noise=torch.randn(batch["particle"].shape, generator=noise),
+        )
+        with torch.no_grad():
+            return model(data, task=task, generator=torch.Generator().manual_seed(0))[f"loss_{task}"]
+
+    for task in ("sim", "recon", "uncond"):
+        assert not torch.isclose(loss(task, 0), loss(task, 1))
+    # ``mask`` splits the hit set, so it draws its own noise.
+    assert torch.equal(loss("mask", 0), loss("mask", 1))
 
 
 def test_samples_do_not_see_each_other():
@@ -201,8 +271,9 @@ def test_samples_do_not_see_each_other():
     assert not torch.allclose(particle_a[2:], particle_b[2:], atol=1e-5)
 
 
-def test_sample_keeps_context_and_fills_targets():
-    model = _toy_model().eval()
+@pytest.mark.parametrize("hit_order", [None, "hilbert"])
+def test_sample_keeps_context_and_fills_targets(hit_order):
+    model = _toy_model(hit_order=hit_order).eval()
     batch = _toy_batch()
     generator = torch.Generator().manual_seed(0)
     out = model.sample(batch, "mask", num_steps=3, generator=generator)

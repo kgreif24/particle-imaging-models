@@ -16,7 +16,13 @@ velocity ``x - noise`` (rectified flow), so every task is conditional
 generation of one set given another. Absent sets contribute no tokens. All
 tokens of a sample attend to each other; a token is identified only by the
 Fourier embedding of its own continuous vector, so there are no detector
-element indices, rank embeddings or other categorical inputs.
+element indices or other categorical inputs.
+
+By default a set is unordered, and a noisy target cannot tell which element it
+is to become. With ``hit_order`` the hits are ordered along a space-filling
+curve through their true positions (the serialization of the Panda models) and
+every hit token also carries its position along the curve as a number in
+``(0, 1)``, so the ``k``-th target always becomes the ``k``-th hit.
 
 The number of target elements is given by the number of target tokens: this
 model does not predict multiplicities.
@@ -27,6 +33,12 @@ Batch contract (packed, see ``pimm.datasets.utils.collate_fn``)::
     offset           (B,)               cumulative hit counts
     particle         (P, particle_dim)  normalised particle vectors
     particle_offset  (B,)               cumulative particle counts
+    hit_noise        (N, hit_dim)       optional: noise paired with each hit
+    particle_noise   (P, particle_dim)  optional: noise paired with each particle
+
+Without the optional keys every target starts from independent noise. With
+them (see ``PairedNoise``) a target starts from the noise vector paired with
+it, except in the ``mask`` task, which always uses independent noise.
 """
 
 from __future__ import annotations
@@ -36,7 +48,8 @@ import torch.nn as nn
 from torch.nn.init import trunc_normal_
 
 from pimm.models.builder import MODELS
-from pimm.models.utils import offset2batch, offset2bincount
+from pimm.models.utils import offset2batch
+from pimm.models.utils.serialization import encode
 
 from .layers import Block, FourierEmbed, PackedLayout, TimeEmbed
 
@@ -67,6 +80,12 @@ class SetFlow(nn.Module):
             a random subset.
         hit_loss_weight, particle_loss_weight: Weights of the two flow losses.
         enable_flash: Use FlashAttention on CUDA; otherwise padded attention.
+        hit_order: Space-filling curve that orders the hits: ``"z"``,
+            ``"z-trans"``, ``"hilbert"`` or ``"hilbert-trans"``; ``None``
+            leaves them unordered.
+        order_range: The curve covers ``[-order_range, order_range]`` in each
+            normalised hit coordinate; hits outside are clamped to the edge.
+        order_depth: Bits per coordinate of the curve's grid.
     """
 
     def __init__(
@@ -88,8 +107,16 @@ class SetFlow(nn.Module):
         hit_loss_weight=1.0,
         particle_loss_weight=1.0,
         enable_flash=True,
+        hit_order=None,
+        order_range=4.0,
+        order_depth=12,
     ):
         super().__init__()
+        if hit_order is not None and hit_dim != 3:
+            raise ValueError("hit_order needs three-dimensional hits")
+        self.hit_order = hit_order
+        self.order_range = float(order_range)
+        self.order_depth = int(order_depth)
         if task_probs is None:
             task_probs = dict(recon=0.3, sim=0.3, mask=0.3, uncond=0.1)
         unknown = set(task_probs) - set(TASKS)
@@ -106,6 +133,12 @@ class SetFlow(nn.Module):
         self.hit_embed = FourierEmbed(hit_dim, embed_dim, **fourier)
         self.particle_embed = FourierEmbed(particle_dim, embed_dim, **fourier)
         self.time_embed = TimeEmbed(embed_dim)
+        # Ranks of a set of up to a few thousand hits differ by 1e-3 or less.
+        self.rank_embed = (
+            FourierEmbed(1, embed_dim, num_bands=num_bands, min_freq=0.5, max_freq=2048.0)
+            if hit_order is not None
+            else None
+        )
         self.set_embed = nn.Parameter(torch.zeros(2, embed_dim))
         self.blocks = nn.ModuleList(
             Block(embed_dim, num_heads, mlp_ratio, qk_norm, drop_path, enable_flash)
@@ -176,6 +209,28 @@ class SetFlow(nn.Module):
         particle_role = torch.tensor(_PARTICLE_ROLE, device=task.device)[task[particle_batch]]
         return hit_role, particle_role
 
+    def _hit_rank(self, hit, hit_batch, hit_role, batch_size):
+        """Position of each hit along the space-filling curve, in ``(0, 1)``.
+
+        Hits are ranked among the hits of their sample that share their role,
+        so a target's rank says nothing about the context and the ranks of
+        ``n`` targets are always ``(k + 0.5) / n``: to generate, hand them out
+        in any order. Returns ``None`` when the model is unordered.
+        """
+        if self.hit_order is None:
+            return None
+        cells = 2**self.order_depth
+        grid = ((hit / self.order_range + 1) * (0.5 * cells)).long().clamp(0, cells - 1)
+        code = encode(grid, depth=self.order_depth, order=self.hit_order)
+        group = hit_batch * 3 + hit_role
+        order = torch.argsort(code, stable=True)
+        order = order[torch.argsort(group[order], stable=True)]
+        counts = torch.bincount(group, minlength=3 * batch_size)
+        starts = counts.cumsum(0) - counts
+        rank = torch.empty_like(order)
+        rank[order] = torch.arange(len(order), device=hit.device) - starts[group[order]]
+        return (rank + 0.5) / counts[group]
+
     def _tasks(self, task, batch_size, device, generator):
         if task is not None:
             return torch.full((batch_size,), TASKS.index(task), device=device)
@@ -185,15 +240,16 @@ class SetFlow(nn.Module):
 
     def _velocity(
         self, hit, hit_time, hit_role, hit_batch, particle, particle_time, particle_role,
-        particle_batch, batch_size,
+        particle_batch, batch_size, hit_rank=None,
     ):
         """Predicted velocity of every hit and particle; zero for absent ones."""
         hit_keep, particle_keep = hit_role != ABSENT, particle_role != ABSENT
+        hit_tokens = self.hit_embed(hit[hit_keep])
+        if self.rank_embed is not None:
+            hit_tokens = hit_tokens + self.rank_embed(hit_rank[hit_keep][:, None])
         tokens = torch.cat(
             [
-                self.hit_embed(hit[hit_keep])
-                + self.time_embed(hit_time[hit_keep])
-                + self.set_embed[0],
+                hit_tokens + self.time_embed(hit_time[hit_keep]) + self.set_embed[0],
                 self.particle_embed(particle[particle_keep])
                 + self.time_embed(particle_time[particle_keep])
                 + self.set_embed[1],
@@ -250,12 +306,21 @@ class SetFlow(nn.Module):
             ("particle", particle, particle_batch, particle_role),
         ):
             noise = torch.randn(x.shape, device=device, generator=generator)
+            paired = input_dict.get(f"{name}_noise")
+            if paired is not None:
+                # Paired noise is matched to a whole set; ``mask`` splits the
+                # set, where a part of the matching is no longer plain noise.
+                whole = (tasks[batch] != MASK)[:, None]
+                noise = torch.where(whole, paired.float(), noise)
             target = role == TARGET
             t = torch.where(target, time[batch], 1.0)
             inputs += [t[:, None] * x + (1 - t[:, None]) * noise, t, role, batch]
             errors[name] = (x - noise, target)
 
-        velocity = dict(zip(("hit", "particle"), self._velocity(*inputs, batch_size)))
+        hit_rank = self._hit_rank(hit, hit_batch, hit_role, batch_size)
+        velocity = dict(
+            zip(("hit", "particle"), self._velocity(*inputs, batch_size, hit_rank=hit_rank))
+        )
         output = {}
         for name, batch in (("hit", hit_batch), ("particle", particle_batch)):
             truth, target = errors[name]
@@ -304,11 +369,15 @@ class SetFlow(nn.Module):
             for x, target in zip((hit, particle), targets)
         ]
 
+        # Ranks from the true hits only fix which output row takes which rank.
+        hit_rank = self._hit_rank(hit, hit_batch, hit_role, batch_size)
+
         def velocity(state, t):
             times = [torch.where(target[:, 0], t, 1.0) for target in targets]
             out = self._velocity(
                 state[0], times[0], hit_role, hit_batch,
                 state[1], times[1], particle_role, particle_batch, batch_size,
+                hit_rank=hit_rank,
             )
             return [v * target for v, target in zip(out, targets)]
 

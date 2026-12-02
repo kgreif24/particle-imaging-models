@@ -80,13 +80,14 @@ The two readers take the tracker hits and truth particles of [ColliderML Release
 
 A shard holds 1000 events (100 with pileup) in one row group, so events are read a shard at a time. `ColliderMLTrackerIterableDataset` streams shards through a shuffle buffer and is the reader for training; `ColliderMLTrackerDataset` keeps a few shards in memory, gives every index the same random crop on each access, and is the reader for validation. The release has a single split, so choose disjoint `shards` ranges for the two.
 
-An event has `coord` (N, 3) in mm, `time`, `layer`, `instance_particle` (the row of each hit's particle) and the particle table `particle_momentum`, `particle_vertex`, `particle_charge`, `particle_pdg`, `particle_primary`. Three transforms prepare it for a model:
+An event has `coord` (N, 3) in mm, `time`, `layer`, `instance_particle` (the row of each hit's particle) and the particle table `particle_momentum`, `particle_vertex`, `particle_charge`, `particle_pdg`, `particle_primary`. These transforms prepare it for a model:
 
 | Transform | Effect |
 |---|---|
 | `PhiWedgeCrop` | keeps the hits in a random azimuthal wedge and the particles with hits on `min_layers` layers inside it and `min_pt`; rotates the wedge onto the +x axis |
 | `ParticleTrackParams` | builds `particle` (P, 6): q/pT, η, φ and the compressed production vertex |
 | `Standardize` | shifts and scales the columns of one key |
+| `PairedNoise` | optional: draws one noise vector per row of a key and matches noise to rows by optimal transport, for flow models that start each element from its own noise vector |
 
 | Option | Default | Effect |
 |---|---|---|
@@ -96,7 +97,7 @@ An event has `coord` (N, 3) in mm, `time`, `layer`, `instance_particle` (the row
 | `min_points` | `1` | redraw or skip samples with fewer hits after the transforms |
 | `samples_per_epoch` | events × `samples_per_event` | epoch length of the stream |
 
-The recipe `colliderml/pretrain/setflow-v1m1-ttbar-pu0-wedge16` trains `SetFlow-v1m1` on these wedges.
+The recipe `colliderml/pretrain/setflow-v1m1-ttbar-pu0-wedge16` trains `SetFlow-v1m1` on these wedges with unordered hits. Two variants change how a noisy hit learns which hit to become: `-hilbert` orders the hits along a Hilbert curve and tells every hit its position on it, and `-paired` uses `PairedNoise`.
 
 ## Your own format
 
