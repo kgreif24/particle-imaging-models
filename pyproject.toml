@@ -51,6 +51,7 @@ train = [
     "cnms; sys_platform == 'linux' and platform_machine == 'x86_64'",
     "pytorch3d-ops; sys_platform == 'linux' and platform_machine == 'x86_64'",
     "serialize-cuda; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "colliderml>=0.4.2 ; platform_machine == 'x86_64' and sys_platform == 'linux'",
 ]
 dev = [
     "black",

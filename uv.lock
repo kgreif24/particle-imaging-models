@@ -411,6 +411,25 @@ wheels = [
 requires-dist = [{ name = "torch" }]
 
 [[package]]
+name = "colliderml"
+version = "0.4.2"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "datasets" },
+    { name = "h5py" },
+    { name = "huggingface-hub" },
+    { name = "numpy" },
+    { name = "pandas" },
+    { name = "polars" },
+    { name = "pyarrow" },
+    { name = "pyyaml" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/34/44/368c18bb6aa13efb224128e4a6de6ca8812ea562ea9087051d02b250b7eb/colliderml-0.4.2.tar.gz", hash = "sha256:1dd8dfa6dd8904ed7b752b88eb7e6c5b0d4d8926798518312637223ad88268ca", size = 107458, upload-time = "2026-06-29T07:11:18.559Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/e7/63/00a9f35d82fac6b610d85f436918cb9008a52fcda65002ba8be7fac7c70f/colliderml-0.4.2-py3-none-any.whl", hash = "sha256:15b3084c8e5434338aa224fd7594cc9e480fec690ed6fa5871945e992c047a20", size = 92312, upload-time = "2026-06-29T07:11:17.244Z" },
+]
+
+[[package]]
 name = "comm"
 version = "0.2.3"
 source = { registry = "https://pypi.org/simple" }
@@ -1880,6 +1899,7 @@ nersc = [
 ]
 train = [
     { name = "cnms", marker = "sys_platform == 'linux'" },
+    { name = "colliderml", marker = "sys_platform == 'linux'" },
     { name = "datasets", marker = "sys_platform == 'linux'" },
     { name = "einops", marker = "sys_platform == 'linux'" },
     { name = "exex", extra = ["wandb"], marker = "sys_platform == 'linux'" },
@@ -1948,6 +1968,7 @@ nersc = [
 ]
 train = [
     { name = "cnms", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'", url = "https://github.com/DeepLearnPhysics/particle-imaging-models/releases/download/pimm-wheels-cu126-torch2.10-cp310/cnms-2.0.0%2Bcu126torch2.10-cp310-cp310-linux_x86_64.whl" },
+    { name = "colliderml", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'", specifier = ">=0.4.2" },
     { name = "datasets", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
     { name = "einops", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
     { name = "exex", extras = ["wandb"], marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
@@ -2065,6 +2086,28 @@ wheels = [
 
 [package.metadata]
 requires-dist = [{ name = "torch" }]
+
+[[package]]
+name = "polars"
+version = "2.0.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "polars-runtime-32" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/8e/e9/001f371ec6a1bb54893f599ceebd56e6144fed4091f09f09fec0021a9276/polars-2.0.0.tar.gz", hash = "sha256:62da109e27a19a9d36657ee25dc035c9d3f87e7bd610526fe467dc37ea7dc115", size = 778215, upload-time = "2026-10-06T11:51:29.679Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ac/09/cc33bbd5463749c116b62c204d88bed6c02a6cb901eac7adab0d38651b07/polars-2.0.0-py3-none-any.whl", hash = "sha256:35d62f3541b7a6d4c360a2e2f07fccc0c2bcbd33b0ea51c83a25417a47a3f3ad", size = 876611, upload-time = "2026-10-06T11:44:04.327Z" },
+]
+
+[[package]]
+name = "polars-runtime-32"
+version = "2.0.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/34/ad/dbb6f6d7070867951532bcfe5e6a648d8777b416b18cddabc07030404e8c/polars_runtime_32-2.0.0.tar.gz", hash = "sha256:b5f9afcc742b4a67eabd2c680ff0f12eb02ede9b4bf807bffabd6dbb9a58d5c7", size = 3591339, upload-time = "2026-10-06T11:51:31.076Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/83/88/e9fecfd49159da92f54ff2445883577a0f1bc195da53ecc9535c458d55dd/polars_runtime_32-2.0.0-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:0d6ac584ea2b38913784db943879412380d92e28ab9cb88e20a77ba71ba3f911", size = 54475036, upload-time = "2026-10-06T11:50:24.411Z" },
+    { url = "https://files.pythonhosted.org/packages/7f/05/304deee59a95865e1b5e9ec7b066069b49093b81b768f473d9d3b165c686/polars_runtime_32-2.0.0-cp310-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:55c26eef325b6840584d91aac232e9cf3ac19e1b904594b9b54131be1edeab4d", size = 54413293, upload-time = "2026-10-06T11:50:31.828Z" },
+]
 
 [[package]]
 name = "portalocker"
