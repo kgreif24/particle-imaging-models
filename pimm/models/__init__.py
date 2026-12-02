@@ -19,3 +19,4 @@ from .panda_detector import *
 from .sonata import *
 from .polarmae import *
 from .volt import *
+from .setflow import *

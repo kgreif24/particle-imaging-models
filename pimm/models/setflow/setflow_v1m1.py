@@ -1,0 +1,325 @@
+"""SetFlow-v1m1: multi-task flow matching between detector hits and truth particles.
+
+One event (or crop of one) is two sets of continuous vectors: its hits and its
+truth particles. Every training sample draws one task, which gives each set a
+role:
+
+    task     hits                         particles
+    recon    context                      target      hits -> particles
+    sim      target                       context     particles -> hits
+    mask     split into context / target  absent      some hits -> the other hits
+    uncond   target                       absent      nothing -> hits
+
+A context element enters the transformer clean, at flow time 1. A target
+element enters as ``x_t = t * x + (1 - t) * noise`` and the model regresses its
+velocity ``x - noise`` (rectified flow), so every task is conditional
+generation of one set given another. Absent sets contribute no tokens. All
+tokens of a sample attend to each other; a token is identified only by the
+Fourier embedding of its own continuous vector, so there are no detector
+element indices, rank embeddings or other categorical inputs.
+
+The number of target elements is given by the number of target tokens: this
+model does not predict multiplicities.
+
+Batch contract (packed, see ``pimm.datasets.utils.collate_fn``)::
+
+    feat             (N, hit_dim)       normalised hit vectors
+    offset           (B,)               cumulative hit counts
+    particle         (P, particle_dim)  normalised particle vectors
+    particle_offset  (B,)               cumulative particle counts
+"""
+
+from __future__ import annotations
+
+import torch
+import torch.nn as nn
+from torch.nn.init import trunc_normal_
+
+from pimm.models.builder import MODELS
+from pimm.models.utils import offset2batch, offset2bincount
+
+from .layers import Block, FourierEmbed, PackedLayout, TimeEmbed
+
+__all__ = ["SetFlow"]
+
+TASKS = ("recon", "sim", "mask", "uncond")
+RECON, SIM, MASK, UNCOND = range(4)
+CONTEXT, TARGET, ABSENT = range(3)
+# Role of the particle set under each task, indexed by task id.
+_PARTICLE_ROLE = (TARGET, CONTEXT, ABSENT, ABSENT)
+
+
+@MODELS.register_module("SetFlow-v1m1")
+class SetFlow(nn.Module):
+    """Multi-task flow-matching transformer over hit and particle sets.
+
+    Args:
+        hit_dim: Width of a hit vector (``feat``).
+        particle_dim: Width of a particle vector (``particle``).
+        embed_dim, depth, num_heads, mlp_ratio, qk_norm, drop_path: Transformer size.
+        num_bands, min_freq, max_freq: Fourier features of the input vectors,
+            in cycles per unit of the normalised inputs.
+        task_probs: Probability of each task in ``TASKS`` for a training sample.
+        mask_ratio: ``(low, high)`` range of the fraction of hits that are
+            targets in the ``mask`` task, drawn per sample.
+        halfspace_prob: Probability that a ``mask`` sample hides the hits on
+            one side of a random plane (the given fraction of them) instead of
+            a random subset.
+        hit_loss_weight, particle_loss_weight: Weights of the two flow losses.
+        enable_flash: Use FlashAttention on CUDA; otherwise padded attention.
+    """
+
+    def __init__(
+        self,
+        hit_dim=3,
+        particle_dim=6,
+        embed_dim=384,
+        depth=8,
+        num_heads=6,
+        mlp_ratio=4.0,
+        qk_norm=True,
+        drop_path=0.0,
+        num_bands=20,
+        min_freq=0.125,
+        max_freq=64.0,
+        task_probs=None,
+        mask_ratio=(0.2, 0.9),
+        halfspace_prob=0.5,
+        hit_loss_weight=1.0,
+        particle_loss_weight=1.0,
+        enable_flash=True,
+    ):
+        super().__init__()
+        if task_probs is None:
+            task_probs = dict(recon=0.3, sim=0.3, mask=0.3, uncond=0.1)
+        unknown = set(task_probs) - set(TASKS)
+        if unknown:
+            raise ValueError(f"Unknown tasks {sorted(unknown)}; choose from {TASKS}")
+        probs = torch.tensor([float(task_probs.get(name, 0.0)) for name in TASKS])
+        self.register_buffer("task_probs", probs / probs.sum(), persistent=False)
+        self.mask_ratio = tuple(mask_ratio)
+        self.halfspace_prob = float(halfspace_prob)
+        self.hit_loss_weight = float(hit_loss_weight)
+        self.particle_loss_weight = float(particle_loss_weight)
+
+        fourier = dict(num_bands=num_bands, min_freq=min_freq, max_freq=max_freq)
+        self.hit_embed = FourierEmbed(hit_dim, embed_dim, **fourier)
+        self.particle_embed = FourierEmbed(particle_dim, embed_dim, **fourier)
+        self.time_embed = TimeEmbed(embed_dim)
+        self.set_embed = nn.Parameter(torch.zeros(2, embed_dim))
+        self.blocks = nn.ModuleList(
+            Block(embed_dim, num_heads, mlp_ratio, qk_norm, drop_path, enable_flash)
+            for _ in range(depth)
+        )
+        self.norm = nn.LayerNorm(embed_dim)
+        self.hit_head = self._head(embed_dim, hit_dim)
+        self.particle_head = self._head(embed_dim, particle_dim)
+
+        self.apply(self._init_weights)
+        trunc_normal_(self.set_embed, std=0.02)
+        for head in (self.hit_head, self.particle_head):
+            nn.init.zeros_(head[-1].weight)
+
+    @staticmethod
+    def _head(embed_dim, out_dim):
+        return nn.Sequential(nn.Linear(embed_dim, embed_dim), nn.GELU(), nn.Linear(embed_dim, out_dim))
+
+    @staticmethod
+    def _init_weights(module):
+        if isinstance(module, nn.Linear):
+            trunc_normal_(module.weight, std=0.02)
+            if module.bias is not None:
+                nn.init.zeros_(module.bias)
+
+    # ------------------------------------------------------------------ roles
+
+    def _unpack(self, input_dict):
+        hit, particle = input_dict["feat"].float(), input_dict["particle"].float()
+        hit_batch = offset2batch(input_dict["offset"].long())
+        particle_batch = offset2batch(input_dict["particle_offset"].long())
+        return hit, particle, hit_batch, particle_batch, len(input_dict["offset"])
+
+    def _mask_targets(self, hit, hit_batch, batch_size, generator):
+        """Target flag per hit for the ``mask`` task (computed for every sample)."""
+        device = hit.device
+
+        def rand(*shape):
+            return torch.rand(*shape, device=device, generator=generator)
+
+        low, high = self.mask_ratio
+        ratio = low + (high - low) * rand(batch_size)
+        halfspace = rand(batch_size) < self.halfspace_prob
+
+        # Fractional rank of each hit along a random direction of its sample.
+        direction = torch.randn(batch_size, hit.shape[1], device=device, generator=generator)
+        projection = (hit * direction[hit_batch]).sum(dim=1)
+        order = torch.argsort(projection)
+        order = order[torch.argsort(hit_batch[order], stable=True)]
+        counts = torch.bincount(hit_batch, minlength=batch_size)
+        starts = counts.cumsum(0) - counts
+        rank = torch.empty_like(order)
+        rank[order] = torch.arange(len(order), device=device) - starts[hit_batch[order]]
+        rank_fraction = (rank + 0.5) / counts[hit_batch]
+
+        score = torch.where(halfspace[hit_batch], rank_fraction, rand(len(hit)))
+        return score < ratio[hit_batch]
+
+    def _roles(self, task, hit, hit_batch, particle_batch, batch_size, generator):
+        """Role of every hit and particle under the per-sample task ids."""
+        hit_task = task[hit_batch]
+        hit_role = torch.full_like(hit_batch, TARGET)
+        hit_role[hit_task == RECON] = CONTEXT
+        masked = hit_task == MASK
+        if masked.any():
+            targets = self._mask_targets(hit, hit_batch, batch_size, generator)
+            hit_role[masked & ~targets] = CONTEXT
+        particle_role = torch.tensor(_PARTICLE_ROLE, device=task.device)[task[particle_batch]]
+        return hit_role, particle_role
+
+    def _tasks(self, task, batch_size, device, generator):
+        if task is not None:
+            return torch.full((batch_size,), TASKS.index(task), device=device)
+        return torch.multinomial(self.task_probs, batch_size, replacement=True, generator=generator)
+
+    # --------------------------------------------------------------- network
+
+    def _velocity(
+        self, hit, hit_time, hit_role, hit_batch, particle, particle_time, particle_role,
+        particle_batch, batch_size,
+    ):
+        """Predicted velocity of every hit and particle; zero for absent ones."""
+        hit_keep, particle_keep = hit_role != ABSENT, particle_role != ABSENT
+        tokens = torch.cat(
+            [
+                self.hit_embed(hit[hit_keep])
+                + self.time_embed(hit_time[hit_keep])
+                + self.set_embed[0],
+                self.particle_embed(particle[particle_keep])
+                + self.time_embed(particle_time[particle_keep])
+                + self.set_embed[1],
+            ]
+        )
+        batch = torch.cat([hit_batch[hit_keep], particle_batch[particle_keep]])
+        # Store each sample's tokens back to back; empty samples take no space.
+        order = torch.argsort(batch, stable=True)
+        lengths = torch.bincount(batch, minlength=batch_size)
+        x = tokens[order]
+        if len(x) > 0:
+            layout = PackedLayout(lengths[lengths > 0])
+            for block in self.blocks:
+                x = block(x, layout)
+        x = self.norm(x)
+        tokens = torch.empty_like(x)
+        tokens[order] = x
+
+        num_hits = int(hit_keep.sum())
+        # The heads set the precision of the generated vectors: keep them in float32.
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            hit_out = self.hit_head(tokens[:num_hits].float())
+            particle_out = self.particle_head(tokens[num_hits:].float())
+        hit_velocity = hit_out.new_zeros(hit.shape)
+        hit_velocity[hit_keep] = hit_out
+        particle_velocity = particle_out.new_zeros(particle.shape)
+        particle_velocity[particle_keep] = particle_out
+        return hit_velocity, particle_velocity
+
+    # -------------------------------------------------------------- training
+
+    def forward(self, input_dict, task=None, generator=None):
+        """Flow-matching losses for one batch.
+
+        Args:
+            input_dict: Packed batch, see the module docstring.
+            task: Force one task from ``TASKS`` on every sample; ``None`` draws
+                a task per sample from ``task_probs``.
+            generator: ``torch.Generator`` on the batch device for a
+                reproducible draw of tasks, masks, times and noise.
+        """
+        hit, particle, hit_batch, particle_batch, batch_size = self._unpack(input_dict)
+        device = hit.device
+        tasks = self._tasks(task, batch_size, device, generator)
+        hit_role, particle_role = self._roles(
+            tasks, hit, hit_batch, particle_batch, batch_size, generator
+        )
+
+        time = torch.rand(batch_size, device=device, generator=generator)
+        losses, errors = {}, {}
+        inputs = []
+        for name, x, batch, role in (
+            ("hit", hit, hit_batch, hit_role),
+            ("particle", particle, particle_batch, particle_role),
+        ):
+            noise = torch.randn(x.shape, device=device, generator=generator)
+            target = role == TARGET
+            t = torch.where(target, time[batch], 1.0)
+            inputs += [t[:, None] * x + (1 - t[:, None]) * noise, t, role, batch]
+            errors[name] = (x - noise, target)
+
+        velocity = dict(zip(("hit", "particle"), self._velocity(*inputs, batch_size)))
+        output = {}
+        for name, batch in (("hit", hit_batch), ("particle", particle_batch)):
+            truth, target = errors[name]
+            error = (velocity[name] - truth).pow(2).mean(dim=1) * target
+            losses[name] = error.sum() / target.sum().clamp(min=1)
+            # Per-task loss, only for tasks with targets in this batch.
+            for index, task_name in enumerate(TASKS):
+                chosen = target & (tasks[batch] == index)
+                if chosen.any():
+                    output[f"loss_{task_name}"] = error[chosen].mean()
+        output["hit_loss"] = losses["hit"]
+        output["particle_loss"] = losses["particle"]
+        output["loss"] = (
+            self.hit_loss_weight * losses["hit"] + self.particle_loss_weight * losses["particle"]
+        )
+        return output
+
+    # -------------------------------------------------------------- sampling
+
+    @torch.no_grad()
+    def sample(
+        self, input_dict, task, num_steps=32, sampler="heun", time_power=2.0, generator=None
+    ):
+        """Generate the target set of ``task`` for every sample of a batch.
+
+        Integrates the learned velocity from noise at ``t = 0`` to ``t = 1`` on
+        the grid ``t_k = 1 - (1 - k / num_steps) ** time_power``, with Euler or
+        Heun steps. The batch provides the context and the number of targets.
+
+        Returns:
+            dict with ``hit`` and ``particle`` (context rows unchanged, target
+            rows generated, in normalised units) and ``hit_role`` /
+            ``particle_role`` (``CONTEXT``, ``TARGET`` or ``ABSENT`` per row).
+        """
+        if sampler not in ("euler", "heun"):
+            raise ValueError(f"Unknown sampler {sampler!r}")
+        hit, particle, hit_batch, particle_batch, batch_size = self._unpack(input_dict)
+        device = hit.device
+        tasks = self._tasks(task, batch_size, device, generator)
+        hit_role, particle_role = self._roles(
+            tasks, hit, hit_batch, particle_batch, batch_size, generator
+        )
+        targets = [(hit_role == TARGET)[:, None], (particle_role == TARGET)[:, None]]
+        state = [
+            torch.where(target, torch.randn(x.shape, device=device, generator=generator), x)
+            for x, target in zip((hit, particle), targets)
+        ]
+
+        def velocity(state, t):
+            times = [torch.where(target[:, 0], t, 1.0) for target in targets]
+            out = self._velocity(
+                state[0], times[0], hit_role, hit_batch,
+                state[1], times[1], particle_role, particle_batch, batch_size,
+            )
+            return [v * target for v, target in zip(out, targets)]
+
+        grid = 1 - (1 - torch.linspace(0, 1, num_steps + 1, device=device)) ** time_power
+        for step in range(num_steps):
+            t0, t1 = grid[step], grid[step + 1]
+            slope = velocity(state, t0)
+            if sampler == "heun" and step < num_steps - 1:
+                ahead = [x + (t1 - t0) * v for x, v in zip(state, slope)]
+                slope = [(v + w) / 2 for v, w in zip(slope, velocity(ahead, t1))]
+            state = [x + (t1 - t0) * v for x, v in zip(state, slope)]
+        return dict(
+            hit=state[0], particle=state[1], hit_role=hit_role, particle_role=particle_role
+        )

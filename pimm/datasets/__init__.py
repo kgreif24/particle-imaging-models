@@ -22,6 +22,7 @@ from .pilarnet import (
 )
 from .jaxtpc_dataset import JAXTPCDataset
 from .lucid_dataset import LUCiDDataset
+from .colliderml import ColliderMLTrackerDataset, ColliderMLTrackerIterableDataset
 from . import transform  # register transform classes
 
 # Dataloader adapters.
