@@ -42,6 +42,7 @@ libs/*
 .codex
 .agents/
 AGENT.md
+CLAUDE.md
 
 # local scratch / private notes
 ablations.csv
