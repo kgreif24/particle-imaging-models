@@ -2,8 +2,6 @@
 
 import glob
 import os
-from copy import deepcopy
-from pathlib import Path
 from typing import Literal
 
 import h5py
@@ -13,7 +11,8 @@ from torch.utils.data import Dataset
 from pimm.utils.logger import get_root_logger
 
 from ..builder import DATASETS
-from ..transform import TRANSFORMS, Compose
+from ..catalog import resolve_data_root
+from ..transform import Compose
 from .decode import decode_event, resolve_revision
 from .overlay import PILArNetOverlayMixin
 from .default import default_transform
@@ -42,43 +41,52 @@ class PILArNetH5Dataset(PILArNetOverlayMixin, Dataset):
     2 muon, 3 pion, 4 proton, 5 none/LED (6 when ``old_pid_mapping``).
 
     Args:
-        data_root (str | None): Root directory of the revision's HDF5 shards.
-            When ``None``, falls back to the revision-specific
-            ``$PILARNET_DATA_ROOT_V3``/``_V3_EXTRA`` variable, then to
-            ``~/.cache/pimm/pilarnet/<revision>``; raises if none exist.
-            Defaults to ``None``.
+        data_root (str | None): Root directory of the HDF5 shards. When it does not
+            exist, ``$PIMM_DATA_ROOT/pilarnet-m``, then
+            ``~/.cache/pimm/datasets/pilarnet-m``. Defaults to ``None``.
         split (str | Sequence[str]): Split name(s) used to glob ``*<split>/*.h5``
             under ``data_root``. Defaults to ``"train"``.
         transform (list[dict] | None): List of transform configs (NOT a prebuilt
             ``Compose``). ``None`` (the default) uses
             :func:`~pimm.datasets.pilarnet.default_transform`; ``[]`` means no
             preprocessing. Defaults to ``None``.
-        test_mode (bool): Emit voxelized/augmented test fragments and force
-            ``loop = 1``. Defaults to ``False``.
-        test_cfg (object): Test config (``voxelize``, ``crop``, ``post_transform``,
-            ``aug_transform``); required when ``test_mode``. Defaults to ``None``.
+        test_mode (bool): Unsupported; must be ``False``. Defaults to ``False``.
         loop (int): Train-time epoch multiplier. Defaults to ``1``.
         ignore_index (int): Ignored-label value. Defaults to ``-1``.
         energy_threshold (float): Drop points with energy at or below this value
-            when positive. Defaults to ``0.0``.
+            when positive. Defaults to ``0.13``.
         min_points (int): Minimum points per event; smaller events are excluded
-            from the index. Defaults to ``1024``.
+            from the index. Defaults to ``0``; the pretraining recipes use ``1024``.
+        max_points (int | None): Maximum points per event; larger events are
+            excluded from the index.
+            Defaults to ``None`` (no cap).
         max_len (int): Cap on event count before the loop multiplier (-1 = no
             cap). Defaults to ``-1``.
+        subset_seed (int | None): With ``max_len``, keep the events at positions
+            ``default_rng(subset_seed).permutation(N)[:max_len]`` of the index instead of the first
+            ``max_len`` so pretraining and downstream pools can share the draw.
+            Overlay donors come from the same events. Defaults to ``None`` (the first ``max_len``).
         remove_low_energy_scatters (bool): Drop the first (LED scatter) cluster
             and its points. Defaults to ``False``.
         old_pid_mapping (bool): Map LED PID to ``6`` instead of ``5``. Defaults
             to ``False``.
-        revision ({"v2", "v3", "v3_extra"}): v3-family schema. ``"v2"`` is
-            served as v3 with a warning. ``v3_extra`` additionally requires
-            momentum/lineage and interaction-vertex tables. Defaults to ``"v3"``.
+        revision ({"v2", "v3", "v3_extra"}): On-disk truth schema. ``v2``
+            uses the historical width-5 cluster-extra table; ``v3_extra``
+            additionally requires momentum/lineage and interaction-vertex
+            tables. Pass ``v2`` or ``v3`` only for an older local copy. Defaults to ``"v3_extra"``.
         overlay_n_events (int | tuple[int, int]): Number (or inclusive range) of
             events to overlay into one point cloud; ``> 1`` enables overlay.
             Defaults to ``1``.
         overlay_prob (float): Probability of applying overlay to a given sample.
             Defaults to ``1.0``.
-        overlay_allow_repeats (bool): Allow the same event to be sampled more
-            than once when overlaying. Defaults to ``True``.
+        overlay_rotate_90 (bool): Rotate each overlaid event by random 90-degree
+            increments about the LAr detector centre. Defaults to ``True``.
+        overlay_dedup (bool): Deduplicate colliding voxels by semantic priority;
+            when ``False``, coincident points are left for ``GridSample`` to merge.
+            Defaults to ``True``.
+        overlay_max_instances (dict[str, int] | None): Largest number of
+            instances per key (e.g. ``instance_particle``) an overlaid event may
+            hold; donors that would exceed it are redrawn. Defaults to ``None``.
 
     Note:
         Loader settings (``batch_size``, ``num_worker``) live at the top level of
@@ -86,13 +94,15 @@ class PILArNetH5Dataset(PILArNetOverlayMixin, Dataset):
         between v1 and v3, so numbers from a v1-era run are not comparable to a
         v3 run on the same split name. Event overlay deduplicates
         colliding voxels by semantic priority (track > shower > Michel > delta >
-        LED) and rotates overlaid events by random 90-degree increments.
+        LED) and rotates overlaid events by random 90-degree increments, unless
+        ``overlay_dedup`` / ``overlay_rotate_90`` turn that off. Donors come from the
+        selected ``max_len`` events.
 
     Example:
         .. code-block:: python
 
             >>> from pimm.datasets.builder import build_dataset
-            >>> ds = build_dataset(dict(type="PILArNetH5Dataset", revision="v3",
+            >>> ds = build_dataset(dict(type="PILArNetH5Dataset",
             ...                         split="train", transform=[], min_points=1024))
             >>> sample = ds[0]
             >>> sorted(sample)[:6]
@@ -103,7 +113,7 @@ class PILArNetH5Dataset(PILArNetOverlayMixin, Dataset):
             (7366, 1)
             >>> # in a config:
             >>> # data = dict(train=dict(type="PILArNetH5Dataset", split="train",
-            >>> #             revision="v3", min_points=1024, transform=transform))
+            >>> #             min_points=1024, transform=transform))
     """
 
     def __init__(
@@ -112,91 +122,68 @@ class PILArNetH5Dataset(PILArNetOverlayMixin, Dataset):
         split="train",
         transform=None,
         test_mode=False,
-        test_cfg=None,
         loop=1,
         ignore_index=-1,
         energy_threshold=0.13,
-        min_points=1024,
+        min_points=0,
         max_len=-1,
         remove_low_energy_scatters=False,
         old_pid_mapping=False,
-        revision: Literal["v2", "v3", "v3_extra"] = "v3",
+        revision: Literal["v2", "v3", "v3_extra"] = "v3_extra",
         # event overlay parameters
         overlay_n_events=1,
         overlay_prob=1.0,
-        overlay_allow_repeats=True,
+        overlay_rotate_90=True,
+        overlay_dedup=True,
+        overlay_max_instances=None,
+        max_points=None,
+        subset_seed=None,
     ):
         super().__init__()
         revision = resolve_revision(revision)
-        self.data_root = data_root
-        if self.data_root is None:
-            env_var = f"PILARNET_DATA_ROOT_{revision.upper()}"
-            # Revision-specific env vars keep each data root independent.
-            self.data_root = os.environ.get(env_var)
-        if self.data_root is None:
-            # Fall back to the default download location
-            default_path = str(Path.home() / ".cache" / "pimm" / "pilarnet" / revision)
-            if os.path.isdir(default_path):
-                self.data_root = default_path
-            else:
-                raise RuntimeError(
-                    f"\nPILArNet data root not found for revision '{revision}'.\n\n"
-                    f"Option 1 - Download the dataset (saves to ~/.cache/pimm/pilarnet/{revision}):\n"
-                    f"    python scripts/pilarnet/download.py --revision {revision} "
-                    "--split test\n\n"
-                    f"Option 2 - Set the environment variable:\n"
-                    f'    export {env_var}="/path/to/pilarnet/{revision}/data"\n\n'
-                    f"Option 3 - Pass data_root directly in your config:\n"
-                    f'    --options data.train.data_root="/path/to/data"\n'
-                )
+        self.data_root = resolve_data_root("pilarnet-m", data_root)
         self.split = split
         self.transform = Compose(
             default_transform() if transform is None else transform
         )
-        self.test_mode = test_mode
-        self.test_cfg = test_cfg if test_mode else None
-        self.loop = loop if not test_mode else 1
+        assert not test_mode, "PILArNetH5Dataset has no test mode"
+        self.loop = loop
         self.ignore_index = ignore_index
         self.old_pid_mapping = old_pid_mapping
 
         self.revision = revision
-        if test_mode:
-            self.test_voxelize = TRANSFORMS.build(self.test_cfg.voxelize)
-            self.test_crop = (
-                TRANSFORMS.build(self.test_cfg.crop) if self.test_cfg.crop else None
-            )
-            self.post_transform = Compose(self.test_cfg.post_transform)
-            self.aug_transform = [Compose(aug) for aug in self.test_cfg.aug_transform]
-
         # event overlay parameters
         self.overlay_n_events = overlay_n_events
         self.overlay_prob = overlay_prob
-        self.overlay_allow_repeats = overlay_allow_repeats
+        self.overlay_rotate_90 = overlay_rotate_90
+        self.overlay_dedup = overlay_dedup
+        self.overlay_max_instances = overlay_max_instances
 
         # PILArNet specific parameters
         self.energy_threshold = energy_threshold
         self.min_points = min_points
+        self.max_points = max_points
         self.remove_low_energy_scatters = remove_low_energy_scatters
         self.max_len = max_len
-        # Get list of h5 files
-        self.h5_files = self.get_h5_files()
-        assert len(self.h5_files) > 0, "No h5 files found"
+        self.files = self.get_files()
+        assert len(self.files) > 0, f"No {split} files found under {self.data_root}"
         self.initted = False
-        self.file_events = []
-
-        # Build index for faster access
         self._build_index()
+        self.subset = None
+        if subset_seed is not None:
+            assert max_len > 0, "subset_seed draws max_len events"
+            total = int(self.cumulative_lengths[-1])
+            self.subset = np.random.default_rng(subset_seed).permutation(total)[:max_len]
 
         logger = get_root_logger()
         logger.info(
-            "Total number of samples in PILArNet {} set: {} x {}.".format(
-                self.cumulative_lengths[-1], self.loop, split
-            )
+            f"Total number of samples in {type(self).__name__} {split} set: "
+            f"{self.cumulative_lengths[-1]} x {self.loop}."
         )
-        if self.overlay_n_events > 1 or (isinstance(self.overlay_n_events, (tuple, list)) and self.overlay_n_events[1] > 1):
+        if self._overlay_enabled():
             logger.info(f"Event overlay enabled: n_events={self.overlay_n_events}, prob={self.overlay_prob}")
 
-    def get_h5_files(self):
+    def get_files(self):
         """Get list of h5 files based on the split."""
         if isinstance(self.split, str):
             split_pattern = f"*{self.split}/*.h5"
@@ -213,53 +200,34 @@ class PILArNetH5Dataset(PILArNetOverlayMixin, Dataset):
         return sorted(h5_files)
 
     def _build_index(self):
-        """Build an index of valid point clouds for faster access."""
+        """Index the events of every file within the point-count limits."""
         log = get_root_logger()
-        log.info("Building index for PILArNetH5Dataset")
-
-        self.cumulative_lengths = []
-        self.indices = []
-
-        for h5_file in self.h5_files:
-            try:
-                # Check if points count file exists
-                points_file = h5_file.replace(".h5", "_points.npy")
-                if os.path.exists(points_file):
-                    npoints = np.load(points_file)
-                    index = np.argwhere(npoints >= self.min_points).flatten()
-                else:
-                    # No points file, count on the fly
-                    log.info(
-                        f"No points count file for {h5_file}, counting points on the fly"
-                    )
-                    with h5py.File(h5_file, "r", libver="latest", swmr=True) as f:
-                        # Get all point counts
-                        npoints = []
-                        for i in range(f['point'].shape[0]):
-                            npoint = f['point'][i].size // 8
-                            npoints.append(npoint)
-                        npoints = np.array(npoints)
-                        index = np.argwhere(npoints >= self.min_points).flatten()
-                        self.file_events.append(npoints.shape[0])
-                if os.path.exists(points_file):
-                    self.file_events.append(int(npoints.shape[0]))
-            except Exception as e:
-                log.warning(f"Error processing {h5_file}: {e}")
-                index = np.array([])
-                self.file_events.append(0)
-
-            self.cumulative_lengths.append(index.shape[0])
-            self.indices.append(index)
-
-        self.cumulative_lengths = np.cumsum(self.cumulative_lengths)
+        log.info(f"Building index for {type(self).__name__}")
+        self.event_sizes = [self._event_sizes(path) for path in self.files]
+        self.indices = [np.flatnonzero(self._kept(sizes)) for sizes in self.event_sizes]
+        self.cumulative_lengths = np.cumsum([len(index) for index in self.indices])
         log.info(
             f"Found {self.cumulative_lengths[-1]} point clouds with at least {self.min_points} points"
         )
 
+    def _event_sizes(self, h5_file):
+        """Points per event of ``h5_file``, from its ``_points.npy`` file when present."""
+        points_file = h5_file.replace(".h5", "_points.npy")
+        if os.path.exists(points_file):
+            return np.load(points_file)
+        get_root_logger().info(f"No points count file for {h5_file}, counting points on the fly")
+        with h5py.File(h5_file, "r", libver="latest", swmr=True) as f:
+            return np.array([f["point"][i].size // 8 for i in range(f["point"].shape[0])])
+
+    def _kept(self, npoints):
+        """Select events within the inclusive point-count limits."""
+        maximum = np.inf if self.max_points is None else self.max_points
+        return (npoints >= self.min_points) & (npoints <= maximum)
+
     def h5py_worker_init(self):
         """Initialize h5py files for each worker."""
         self.h5data = []
-        for h5_file in self.h5_files:
+        for h5_file in self.files:
             self.h5data.append(h5py.File(h5_file, mode="r", libver="latest", swmr=True))
         self.initted = True
 
@@ -280,16 +248,8 @@ class PILArNetH5Dataset(PILArNetOverlayMixin, Dataset):
         """
         if not self.initted:
             self.h5py_worker_init()
-
-        # Find which h5 file and index the point cloud is in
-        h5_idx = np.searchsorted(self.cumulative_lengths, idx, side="right")
-        if h5_idx > 0:
-            idx_in_file = idx - self.cumulative_lengths[h5_idx - 1]
-        else:
-            idx_in_file = idx
-
+        h5_idx, file_idx = self._locate(idx)
         h5_file = self.h5data[h5_idx]
-        file_idx = self.indices[h5_idx][idx_in_file]
 
         # load raw arrays for this event and decode into a flat data_dict
         data_dict = decode_event(
@@ -313,33 +273,28 @@ class PILArNetH5Dataset(PILArNetOverlayMixin, Dataset):
         )
 
         # add metadata
-        h5_name = os.path.basename(self.h5_files[h5_idx])
-        data_dict["name"] = f"{h5_name}_{file_idx}"
+        data_dict["name"] = self.get_data_name(idx)
         data_dict["split"] = self.split if isinstance(self.split, str) else "custom"
         data_dict["revision"] = self.revision
 
         return data_dict
 
+    def _locate(self, idx):
+        """File number and in-file event number of item ``idx``."""
+        if self.subset is not None:
+            idx = int(self.subset[idx % len(self.subset)])
+        k = int(np.searchsorted(self.cumulative_lengths, idx, side="right"))
+        return k, int(self.indices[k][idx - (self.cumulative_lengths[k - 1] if k else 0)])
+
     def get_data_name(self, idx):
         """Get name for the point cloud."""
-        if not self.initted:
-            self.h5py_worker_init()
-
-        # Find which h5 file and index the point cloud is in
-        h5_idx = np.searchsorted(self.cumulative_lengths, idx, side="right")
-        if h5_idx > 0:
-            idx_in_file = idx - self.cumulative_lengths[h5_idx - 1]
-        else:
-            idx_in_file = idx
-
-        h5_name = os.path.basename(self.h5_files[h5_idx])
-        file_idx = self.indices[h5_idx][idx_in_file]
-
-        return f"{h5_name}_{file_idx}"
+        k, file_idx = self._locate(idx)
+        return f"{os.path.basename(self.files[k])}_{file_idx}"
 
     def _num_source_events(self):
-        """Count of distinct events (pre-``loop``); overlay samples from this."""
-        return int(self.cumulative_lengths[-1])
+        """Count of donor events: the selected ``max_len`` events."""
+        total = int(self.cumulative_lengths[-1])
+        return min(self.max_len, total) if self.max_len > 0 else total
 
     def prepare_train_data(self, idx):
         """Prepare training data with transforms."""
@@ -347,34 +302,8 @@ class PILArNetH5Dataset(PILArNetOverlayMixin, Dataset):
         data_dict = self._maybe_overlay(data_dict)
         return self.transform(data_dict)
 
-    def prepare_test_data(self, idx):
-        """Prepare test data with test transforms."""
-        # Load data
-        data_dict = self.get_data(idx % len(self))
-        data_dict = self._maybe_overlay(data_dict)
-
-        # Apply transforms
-        if self.transform is not None:
-            data_dict = self.transform(data_dict)
-
-        # Test mode specific handling
-        result_dict = dict(segment=data_dict.pop("segment"), name=data_dict.pop("name"))
-        if "origin_segment" in data_dict:
-            assert "inverse" in data_dict
-            result_dict["origin_segment"] = data_dict.pop("origin_segment")
-            result_dict["inverse"] = data_dict.pop("inverse")
-
-        data_dict_list = []
-        for aug in self.aug_transform:
-            data_dict_list.append(aug(deepcopy(data_dict)))
-        return result_dict
-
     def __getitem__(self, idx):
-        real_idx = idx % len(self)
-        if self.test_mode:
-            return self.prepare_test_data(real_idx)
-        else:
-            return self.prepare_train_data(real_idx)
+        return self.prepare_train_data(idx % len(self))
 
     def __len__(self):
         if self.max_len > 0:

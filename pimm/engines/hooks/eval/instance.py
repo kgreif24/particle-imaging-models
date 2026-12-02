@@ -1,0 +1,657 @@
+import numpy as np
+import torch
+
+import pimm.utils.comm as comm
+from pimm.distributed import unwrap_model
+from pimm.engines.metrics import (
+    aggregate_instance_results,
+    eval_instances,
+    instance_ari,
+)
+
+from pimm.engines.hooks.default import HookBase, get_writer_step
+from pimm.engines.hooks.builder import HOOKS
+from pimm.engines.metrics.panoptic import (
+    event_row,
+    noise_class,
+    noise_points,
+    scored_points,
+    summarize_rows,
+)
+from pimm.observability import structured_logger as sl
+from pimm.models.utils.misc import offset2bincount
+from sklearn.metrics import adjusted_rand_score
+
+
+@HOOKS.register_module()
+class InstanceSegmentationEvaluator(HookBase):
+    """Instance-level segmentation metrics including ARI and detection/class stats.
+
+    Runs the model with ``return_point=True`` on ``trainer.val_loader`` (batch
+    size MUST be 1), postprocesses predicted instance masks via
+    ``model.postprocess``, and greedily matches them to ground-truth instances
+    by mask IoU. For each configured label it reports detection
+    precision/recall/F1 and mean matched IoU, FP/FN counts, macro
+    classification precision/recall/F1 on matched instances, mean Adjusted Rand
+    Index (ARI). Supports a single default label
+    (``labels=(None,)``) or multiple auxiliary labels via
+    ``outputs_by_label``. Results are gathered to rank 0 on multi-GPU. The
+    primary label's detection F1 is published as the checkpoint-selection metric
+    (``current_metric_value`` = ``det_f1``, ``current_metric_name`` =
+    ``<prefix>/ins_det_f1``). Runs after every step when ``every_n_steps > 0``
+    (when ``(global_iter + 1) % every_n_steps == 0``), otherwise after each
+    epoch; only when ``cfg.evaluate`` is true. Registered as
+    ``InstanceSegmentationEvaluator`` (use as ``type`` in a ``hooks=[...]``
+    entry).
+
+    Args:
+        every_n_steps (int): Step cadence; ``0`` evaluates once per epoch.
+            Defaults to ``0``.
+        stuff_threshold (float): Threshold passed to ``model.postprocess`` for
+            stuff/semantic regions. Defaults to ``0.5``.
+        mask_threshold (float): Per-point probability threshold for binarizing
+            predicted masks in postprocessing. Defaults to ``0.5``.
+        class_names (list | dict | None): Class names for logging; a list
+            (shared) or a per-label dict. Falls back to data-config/model
+            metadata. Defaults to ``None``.
+        stuff_classes (list | None): Class ids treated as stuff. Defaults to
+            ``None``.
+        iou_thresh (float): Minimum mask IoU for a prediction to count as a
+            true-positive match. Defaults to ``0.5``.
+        require_class_for_match (bool): Require predicted and GT classes to
+            agree for a match to count. Defaults to ``False``.
+        labels (str | Sequence | None): Label(s) to evaluate; ``None`` evaluates
+            the default instance/segment label. Defaults to ``None`` (treated as
+            ``(None,)``).
+        prefix (str | None): Writer metric prefix; defaults to ``val`` (or
+            ``val/<label>`` for named labels) when ``None``. Defaults to
+            ``None``.
+        primary_label (Any): Label whose ``det_f1`` becomes the selection
+            metric; defaults to the first entry of ``labels``. Defaults to
+            ``None``.
+        selection_reduction (str | None): Optionally select checkpoints from a
+            reduction over every configured label's detection F1. Supported
+            values are ``"mean"`` and ``"harmonic_mean"``. When set, this
+            supersedes ``primary_label`` and requires metrics for every label.
+            Defaults to ``None``.
+        set_current_metric (bool): Whether to publish a checkpoint-selection
+            metric at all. Defaults to ``True``.
+        instance_key (str | dict | None): Override input key for GT instance ids
+            (per label). Defaults to ``None``.
+        segment_key (str | dict | None): Override input key for GT semantic
+            labels (per label). Defaults to ``None``.
+        log_ari (bool): Compute and log mean ARI over events. Defaults to True.
+        ari_include_unassigned (bool): Score missed hits as singleton clusters. Defaults to False.
+        panoptic_selection (bool): Select checkpoints by the harmonic mean of
+            all-point ARI and macro PQ with a noise class. Defaults to False.
+
+    Note:
+        Requires validation batch size 1 (asserted). The selection metric is
+        instance detection F1 of the primary label (higher is better).
+
+    Example:
+        Add to ``cfg.hooks`` (validation batch size MUST be 1); it scores
+        instance masks and sets the selection metric:
+
+        .. code-block:: python
+
+            hooks = [
+                dict(type="InstanceSegmentationEvaluator", every_n_steps=2000,
+                     iou_thresh=0.5, labels="particle"),
+            ]
+            # → every 2000 steps logs  val/particle/ins_det_{precision,recall,f1,
+            #   mean_iou,fp,fn,fp_per_gt,fn_per_gt}, val/particle/ins_cls_macro_
+            #   {precision,recall,f1}, val/particle/ins_ari  and sets the
+            #   checkpoint-selection metric to val/particle/ins_det_f1
+    """
+
+    def __init__(
+        self,
+        every_n_steps=0,
+        stuff_threshold=0.5,
+        mask_threshold=0.5,
+        class_names=None,
+        stuff_classes=None,
+        iou_thresh=0.5,
+        require_class_for_match=False,
+        labels=None,
+        prefix=None,
+        primary_label=None,
+        selection_reduction=None,
+        set_current_metric=True,
+        instance_key=None,
+        segment_key=None,
+        log_ari=True,
+        ari_include_unassigned=False,
+        panoptic_selection=False,
+    ):
+        """Configure label-specific instance metrics and logging behavior."""
+        self.every_n_steps = int(every_n_steps)
+        self.stuff_threshold = float(stuff_threshold)
+        self.mask_threshold = float(mask_threshold)
+        self.iou_thresh = float(iou_thresh)
+        self.require_class_for_match = bool(require_class_for_match)
+        if labels is None:
+            labels = (None,)
+        elif isinstance(labels, str):
+            labels = (labels,)
+        self.labels = tuple(labels)
+        self.prefix = prefix
+        self.primary_label = primary_label
+        if selection_reduction not in (None, "mean", "harmonic_mean"):
+            raise ValueError(
+                "selection_reduction must be None, 'mean', or 'harmonic_mean'"
+            )
+        self.selection_reduction = selection_reduction
+        self.set_current_metric = bool(set_current_metric)
+        self.instance_key = instance_key
+        self.segment_key = segment_key
+        self.log_ari = bool(log_ari)
+        self.ari_include_unassigned = bool(ari_include_unassigned)
+        self.panoptic_selection = bool(panoptic_selection)
+        self.class_names = class_names
+        self.stuff_classes = stuff_classes
+
+    @staticmethod
+    def _select_for_label(value, label, default=None):
+        """Resolve scalar or label-keyed config values for one label."""
+        if value is None:
+            return default
+        if isinstance(value, dict):
+            if label in value:
+                return value[label]
+            label_key = str(label)
+            if label_key in value:
+                return value[label_key]
+            return value.get("default", default)
+        return value
+
+    def _metric_prefix(self, label):
+        """Return the writer prefix used for a label's metrics."""
+        prefix = self.prefix
+        if prefix is None:
+            prefix = "val" if label is None else f"val/{label}"
+        return str(prefix).strip("/")
+
+    def _metric_key(self, label, name):
+        """Return the full writer metric key for a label and metric name."""
+        return f"{self._metric_prefix(label)}/{name}"
+
+    @staticmethod
+    def _label_name(label):
+        """Return a readable name for default or explicit labels."""
+        return "default" if label is None else str(label)
+
+    def _label_specs(self, model):
+        """Return optional model-provided label metadata."""
+        return getattr(model, "label_specs", {}) or {}
+
+    @staticmethod
+    def _spec_value(spec, name, default=None):
+        """Read a field from a dictionary or dataclass label config."""
+        return (
+            spec.get(name, default)
+            if isinstance(spec, dict)
+            else getattr(spec, name, default)
+        )
+
+    def _resolve_class_names(self, label, model):
+        """Resolve class names from hook config, data config, or model specs."""
+        class_names = self._select_for_label(self.class_names, label, None)
+        if class_names:
+            return tuple(class_names)
+
+        data_cfg = self.trainer.cfg.data
+        if label is not None:
+            label_names_key = f"{label}_names"
+            if hasattr(data_cfg, label_names_key):
+                return tuple(getattr(data_cfg, label_names_key))
+            if label == "interaction" and hasattr(data_cfg, "interaction_names"):
+                return tuple(data_cfg.interaction_names)
+            if label == "particle" and hasattr(data_cfg, "names"):
+                return tuple(data_cfg.names)
+
+            spec = self._label_specs(model).get(label, {})
+            num_classes = self._spec_value(spec, "num_classes")
+            if num_classes is not None:
+                return tuple(range(int(num_classes)))
+
+        if hasattr(data_cfg, "names"):
+            return tuple(data_cfg.names)
+        return tuple(range(data_cfg.num_classes))
+
+    def _resolve_gt_labels(self, input_dict, point, model, label):
+        """Return instance and segment ground truth tensors for one label."""
+        if label is None:
+            return (
+                getattr(point, "instance", None),
+                getattr(point, "segment", None),
+            )
+        instance_key, segment_key = self._gt_keys(input_dict, model, label)
+        return input_dict.get(instance_key), input_dict.get(segment_key)
+
+    def _gt_keys(self, input_dict, model, label):
+        """Input keys of a named label's ground-truth instance ids and semantic labels."""
+        spec = self._label_specs(model).get(label, {})
+        instance_key = (
+            self._select_for_label(self.instance_key, label, None)
+            or self._spec_value(spec, "instance_key")
+            or f"instance_{label}"
+        )
+        segment_key = (
+            self._select_for_label(self.segment_key, label, None)
+            or self._spec_value(spec, "segment_key")
+            or f"segment_{label}"
+        )
+        return instance_key, segment_key
+
+    def _get_label_predictions(self, output_dict, label):
+        """Return model predictions for an auxiliary label when available."""
+        if label is not None and "outputs_by_label" in output_dict:
+            outputs_by_label = output_dict["outputs_by_label"]
+            if label in outputs_by_label:
+                return outputs_by_label[label]
+        return None
+
+    def _primary(self):
+        """The label whose metrics select checkpoints: ``primary_label``, else the first label."""
+        return (
+            self.labels[0]
+            if self.primary_label is None and self.labels
+            else self.primary_label
+        )
+
+    def _should_set_current_metric(self, label):
+        """Return whether this label should update checkpoint selection metrics."""
+        if self.selection_reduction is not None or self.panoptic_selection:
+            return False
+        if not self.set_current_metric:
+            return False
+        return label == self._primary()
+
+    @staticmethod
+    def _reduce_selection_metrics(values, reduction):
+        """Reduce per-label F1 values into a joint checkpoint metric."""
+        values = np.asarray(values, dtype=np.float64)
+        if values.size == 0 or not np.isfinite(values).all():
+            return None
+        if reduction == "mean":
+            return float(values.mean())
+        if reduction == "harmonic_mean":
+            if np.any(values <= 0):
+                return 0.0
+            return float(values.size / np.reciprocal(values).sum())
+        raise ValueError(f"unsupported selection reduction: {reduction!r}")
+
+    def after_step(self):
+        """Run instance evaluation on the configured step cadence."""
+        if self.trainer.cfg.evaluate and self.every_n_steps > 0:
+            global_iter = (
+                self.trainer.comm_info["iter"]
+                + self.trainer.comm_info["iter_per_epoch"]
+                * self.trainer.comm_info["epoch"]
+            )
+            if (global_iter + 1) % self.every_n_steps == 0:
+                self.eval()
+
+    def after_epoch(self):
+        """Run instance evaluation after epochs when step cadence is disabled."""
+        if self.trainer.cfg.evaluate and self.every_n_steps == 0:
+            self.eval()
+
+    @sl.log_trace_span("evaluation.instance_segmentation")
+    def eval(self):
+        """Evaluate instance masks, class labels and ARI."""
+        sl.add_step_tag("evaluation")
+        label_msg = ", ".join(self._label_name(label) for label in self.labels)
+        self.trainer.logger.info(
+            f">>>>>>>>>>>>>> Start Instance Segmentation Evaluation [{label_msg}] >>>>>>>>>>>>>>>>"
+        )
+        self.trainer.model.eval()
+        model = unwrap_model(self.trainer.model)
+
+        all_stats_by_label = {label: [] for label in self.labels}
+        ari_scores_by_label = {label: [] for label in self.labels}
+        panoptic_rows = []
+
+        for input_dict in self.trainer.val_loader:
+            assert (
+                len(input_dict["offset"]) == 1
+            ), "InstanceSegmentationEvaluator requires bs=1"
+
+            for key, value in input_dict.items():
+                if isinstance(value, torch.Tensor):
+                    input_dict[key] = value.cuda(non_blocking=True)
+
+            with torch.no_grad():
+                output_dict = self.trainer.model(input_dict, return_point=True)
+
+            point = output_dict.get("point")
+            if point is None:
+                raise KeyError("InstanceSegmentationEvaluator: the model returned no point data")
+
+            point_counts = output_dict.get("point_counts")
+            if point_counts is None:
+                point_counts = offset2bincount(point.offset)
+
+            for label in self.labels:
+                gt_instance, gt_segment = self._resolve_gt_labels(
+                    input_dict, point, model, label
+                )
+                label_name = self._label_name(label)
+                if gt_instance is None or gt_segment is None:
+                    raise KeyError(f"InstanceSegmentationEvaluator[{label_name}]: the batch has no instance or semantic labels")
+
+                task_output = self._get_label_predictions(output_dict, label)
+                if task_output is not None:
+                    pred_masks_list = task_output.get("pred_masks")
+                    pred_logits_list = task_output.get("pred_logits")
+                    post_input = {
+                        "outputs_by_label": output_dict["outputs_by_label"],
+                        "point_counts": point_counts,
+                    }
+                else:
+                    pred_masks_list = output_dict.get("pred_masks")
+                    pred_logits_list = output_dict.get("pred_logits")
+                    stuff_probs = (
+                        point.outputs.get("stuff_probs")
+                        if hasattr(point, "outputs")
+                        else None
+                    )
+                    post_input = {
+                        "pred_masks": pred_masks_list,
+                        "pred_logits": pred_logits_list,
+                        "stuff_probs": stuff_probs,
+                        "point_counts": point_counts,
+                    }
+
+                if not pred_masks_list or pred_logits_list is None:
+                    raise KeyError(f"InstanceSegmentationEvaluator[{label_name}]: the model returned no masks or class logits")
+
+                post_kwargs = dict(
+                    stuff_threshold=self.stuff_threshold,
+                    mask_threshold=self.mask_threshold,
+                )
+                if label is not None:
+                    post_kwargs["label"] = label
+                results = model.postprocess(post_input, **post_kwargs)
+
+                pred_instance_labels = results["instance_labels"].cpu()
+                pred_pid_labels = results["class_labels"].cpu()
+
+                gt_inst = (
+                    gt_instance.detach().reshape(-1).cpu().numpy().astype(np.int64)
+                )
+                gt_pid = gt_segment.detach().reshape(-1).cpu().numpy().astype(np.int64)
+                pr_inst = pred_instance_labels.numpy().astype(np.int64)
+                pr_pid = pred_pid_labels.numpy().astype(np.int64)
+                class_names = self._resolve_class_names(label, model)
+
+                stats = eval_instances(
+                    gt_inst,
+                    pr_inst,
+                    gt_pid,
+                    pr_pid,
+                    class_names=class_names,
+                    iou_thresh=self.iou_thresh,
+                    require_class_for_match=self.require_class_for_match,
+                )
+                all_stats_by_label[label].append(stats)
+
+                if self.log_ari and self.ari_include_unassigned:
+                    ari_scores_by_label[label].append(instance_ari(gt_inst, pr_inst))
+                elif self.log_ari:
+                    valid_ari_mask = pr_inst != -1
+                    if valid_ari_mask.any():
+                        ari_scores_by_label[label].append(
+                            adjusted_rand_score(
+                                gt_inst[valid_ari_mask], pr_inst[valid_ari_mask]
+                            )
+                        )
+                    else:
+                        ari_scores_by_label[label].append(float("nan"))
+                if self.panoptic_selection and label == self._primary():
+                    spec = self._label_specs(model).get(label, {})
+                    hit_inst, hit_pid, voxel = scored_points(
+                        input_dict, *self._gt_keys(input_dict, model, label)
+                    )
+                    gt_noise, pr_noise = noise_points(
+                        input_dict, spec, results, hit_inst, hit_pid, voxel, pr_inst
+                    )
+                    panoptic_rows.append(
+                        event_row(
+                            hit_inst,
+                            hit_pid,
+                            pr_inst[voxel],
+                            pr_pid[voxel],
+                            gt_noise,
+                            pr_noise,
+                            int(spec["num_classes"]),
+                            noise_class(spec),
+                            self.iou_thresh,
+                        )
+                    )
+
+        if comm.get_world_size() > 1:
+            gathered = comm.gather(
+                (
+                    all_stats_by_label,
+                    ari_scores_by_label,
+                    panoptic_rows,
+                ),
+                dst=0,
+            )
+            if comm.get_rank() == 0:
+                merged_stats = {label: [] for label in self.labels}
+                merged_ari = {label: [] for label in self.labels}
+                panoptic_rows = []
+                for stats_chunk, ari_chunk, panoptic_chunk in gathered:
+                    for label in self.labels:
+                        merged_stats[label].extend(stats_chunk.get(label, []))
+                        merged_ari[label].extend(ari_chunk.get(label, []))
+                    panoptic_rows.extend(panoptic_chunk)
+                all_stats_by_label = merged_stats
+                ari_scores_by_label = merged_ari
+            else:
+                all_stats_by_label = {label: [] for label in self.labels}
+                ari_scores_by_label = {label: [] for label in self.labels}
+
+        if comm.get_world_size() > 1 and comm.get_rank() != 0:
+            self.trainer.model.train()
+            return
+
+        logged_any = False
+        det_f1_by_label = {}
+        for label in self.labels:
+            all_stats = all_stats_by_label[label]
+            label_name = self._label_name(label)
+            if not all_stats:
+                self.trainer.logger.warning(
+                    f"InstanceSegmentationEvaluator[{label_name}]: no stats computed"
+                )
+                continue
+
+            aggregated = aggregate_instance_results(
+                all_stats, require_class_for_match=self.require_class_for_match
+            )
+            class_names = self._resolve_class_names(label, model)
+
+            det = aggregated["detection"]
+            cls = aggregated["classification_on_matched"]
+            det_prec = det["precision"]
+            det_rec = det["recall"]
+            det_f1 = det["f1"]
+            det_f1_by_label[label] = float(det_f1)
+            det_iou = det["mean_matched_iou"]
+            total_gt = int(det.get("num_gt", 0))
+            total_pred = int(det.get("num_pred", 0))
+            total_matched = int(det.get("num_matched", 0))
+            fp_det = max(total_pred - total_matched, 0)
+            fn_det = max(total_gt - total_matched, 0)
+            fp_per_gt = (fp_det / total_gt) if total_gt > 0 else 0.0
+            fn_per_gt = (fn_det / total_gt) if total_gt > 0 else 0.0
+
+            support = cls["support"]
+            if np.any(support > 0):
+                precision_macro = float(np.mean(cls["precision"][support > 0]))
+                recall_macro = float(np.mean(cls["recall"][support > 0]))
+                f1_macro = float(np.mean(cls["f1"][support > 0]))
+            else:
+                precision_macro = recall_macro = f1_macro = 0.0
+
+            ari_clean = np.asarray(ari_scores_by_label[label], dtype=float)
+            ari_clean = ari_clean[~np.isnan(ari_clean)]
+            ari_mean = float(np.mean(ari_clean)) if ari_clean.size else float("nan")
+
+            self.trainer.logger.info(
+                "[{}] Detection P={:.3f} R={:.3f} F1={:.3f} IoU={:.3f}".format(
+                    label_name, det_prec, det_rec, det_f1, det_iou
+                )
+            )
+            self.trainer.logger.info(
+                "[{}] Counts GT={} Pred={} TP={} FP={} FN={} (FP/GT={:.3f} FN/GT={:.3f})".format(
+                    label_name,
+                    total_gt,
+                    total_pred,
+                    total_matched,
+                    fp_det,
+                    fn_det,
+                    fp_per_gt,
+                    fn_per_gt,
+                )
+            )
+            self.trainer.logger.info(
+                "[{}] Classification macro P={:.3f} R={:.3f} F1={:.3f}".format(
+                    label_name, precision_macro, recall_macro, f1_macro
+                )
+            )
+            if self.log_ari:
+                if not np.isnan(ari_mean):
+                    self.trainer.logger.info(
+                        "[{}] ARI mean={:.3f}".format(label_name, ari_mean)
+                    )
+                else:
+                    self.trainer.logger.info("[{}] ARI mean=n/a".format(label_name))
+
+            if self.trainer.writer is not None:
+                step = get_writer_step(self.trainer)
+                self.trainer.writer.add_scalar(
+                    self._metric_key(label, "ins_det_precision"), det_prec, step
+                )
+                self.trainer.writer.add_scalar(
+                    self._metric_key(label, "ins_det_recall"), det_rec, step
+                )
+                self.trainer.writer.add_scalar(
+                    self._metric_key(label, "ins_det_f1"), det_f1, step
+                )
+                self.trainer.writer.add_scalar(
+                    self._metric_key(label, "ins_det_mean_iou"), det_iou, step
+                )
+                self.trainer.writer.add_scalar(
+                    self._metric_key(label, "ins_det_fp"), fp_det, step
+                )
+                self.trainer.writer.add_scalar(
+                    self._metric_key(label, "ins_det_fn"), fn_det, step
+                )
+                self.trainer.writer.add_scalar(
+                    self._metric_key(label, "ins_det_fp_per_gt"), fp_per_gt, step
+                )
+                self.trainer.writer.add_scalar(
+                    self._metric_key(label, "ins_det_fn_per_gt"), fn_per_gt, step
+                )
+                self.trainer.writer.add_scalar(
+                    self._metric_key(label, "ins_cls_macro_precision"),
+                    precision_macro,
+                    step,
+                )
+                self.trainer.writer.add_scalar(
+                    self._metric_key(label, "ins_cls_macro_recall"),
+                    recall_macro,
+                    step,
+                )
+                self.trainer.writer.add_scalar(
+                    self._metric_key(label, "ins_cls_macro_f1"), f1_macro, step
+                )
+                if self.log_ari and not np.isnan(ari_mean):
+                    self.trainer.writer.add_scalar(
+                        self._metric_key(label, "ins_ari"), ari_mean, step
+                    )
+
+            if self._should_set_current_metric(label):
+                self.trainer.comm_info["current_metric_value"] = det_f1
+                self.trainer.comm_info["current_metric_name"] = self._metric_key(
+                    label, "ins_det_f1"
+                )
+            logged_any = True
+
+        if not logged_any:
+            self.trainer.model.train()
+            return
+
+        if self.set_current_metric and self.selection_reduction is not None:
+            missing = [label for label in self.labels if label not in det_f1_by_label]
+            if missing:
+                self.trainer.logger.warning(
+                    "Joint instance checkpoint metric unavailable; missing labels: %s",
+                    ", ".join(self._label_name(label) for label in missing),
+                )
+            else:
+                joint_metric = self._reduce_selection_metrics(
+                    [det_f1_by_label[label] for label in self.labels],
+                    self.selection_reduction,
+                )
+                if joint_metric is not None:
+                    joint_prefix = (
+                        str(self.prefix).strip("/")
+                        if self.prefix is not None
+                        else "val"
+                    )
+                    joint_name = (
+                        f"{joint_prefix}/joint/ins_det_f1_"
+                        f"{self.selection_reduction}"
+                    )
+                    self.trainer.comm_info["current_metric_value"] = joint_metric
+                    self.trainer.comm_info["current_metric_name"] = joint_name
+                    if self.trainer.writer is not None:
+                        self.trainer.writer.add_scalar(
+                            joint_name, joint_metric, get_writer_step(self.trainer)
+                        )
+                    self.trainer.logger.info(
+                        "[joint] Detection F1 %s=%.3f over labels %s",
+                        self.selection_reduction,
+                        joint_metric,
+                        ", ".join(self._label_name(label) for label in self.labels),
+                    )
+
+        if self.panoptic_selection and panoptic_rows:
+            spec = self._label_specs(model).get(self._primary(), {})
+            summary = summarize_rows(
+                panoptic_rows, int(spec["num_classes"]), noise_class(spec)
+            )
+            prefix = self._metric_prefix(self._primary())
+            self.trainer.logger.info(
+                "[%s] ARI=%.4f PQ=%.4f headline=%.4f (%d events)",
+                self._label_name(self._primary()),
+                summary["ari"],
+                summary["pid_pq"],
+                summary["headline"],
+                len(panoptic_rows),
+            )
+            if self.trainer.writer is not None:
+                step = get_writer_step(self.trainer)
+                for name, key in (
+                    ("fm4npp_ari", "ari"),
+                    ("pq", "pid_pq"),
+                    ("headline", "headline"),
+                ):
+                    self.trainer.writer.add_scalar(
+                        f"{prefix}/{name}", summary[key], step
+                    )
+            if self.set_current_metric:
+                self.trainer.comm_info["current_metric_value"] = summary["headline"]
+                self.trainer.comm_info["current_metric_name"] = f"{prefix}/headline"
+
+        self.trainer.logger.info(
+            "<<<<<<<<<<<<<<<<< End Instance Segmentation Evaluation <<<<<<<<<<<<<<<<<"
+        )
+        self.trainer.model.train()

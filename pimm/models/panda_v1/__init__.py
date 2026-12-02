@@ -1,0 +1,1 @@
+from .panda_detector_v1m1 import PandaV1Detector
