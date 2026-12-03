@@ -36,84 +36,93 @@ hit_scale = (330.0, 65.0, 1350.0)
 particle_center = (0.0, 0.0, 0.0, 1.4, 0.0, 0.0)
 particle_scale = (1.1, 1.65, 0.3, 2.4, 1.8, 1.45)
 
-model = dict(
-    type="SetFlow-v1m1",
-    hit_dim=3,
-    particle_dim=6,
-    embed_dim=384,
-    depth=8,
-    num_heads=6,
-    mlp_ratio=4.0,
-    num_bands=20,
-    min_freq=0.125,
-    max_freq=64.0,
-    task_probs=dict(recon=0.3, sim=0.3, mask=0.3, uncond=0.1),
-    mask_ratio=(0.2, 0.9),
-    halfspace_prob=0.5,
-)
+model = {
+    "type": "SetFlow-v1m1",
+    "hit_dim": 3,
+    "particle_dim": 6,
+    "embed_dim": 384,
+    "depth": 8,
+    "num_heads": 6,
+    "mlp_ratio": 4.0,
+    "num_bands": 20,
+    "min_freq": 0.125,
+    "max_freq": 64.0,
+    "task_probs": {"recon": 0.3, "sim": 0.3, "mask": 0.3, "uncond": 0.1},
+    "mask_ratio": (0.2, 0.9),
+    "halfspace_prob": 0.5,
+}
 
 epoch = 20
 eval_every = 1000  # steps between validations and checkpoints
-optimizer = dict(type="AdamW", lr=5.0e-4, weight_decay=0.05)
-scheduler = dict(
-    type="OneCycleLR",
-    max_lr=5.0e-4,
-    pct_start=0.05,
-    anneal_strategy="cos",
-    div_factor=10.0,
-    final_div_factor=100.0,
-)
+optimizer = {"type": "AdamW", "lr": 5.0e-4, "weight_decay": 0.05}
+scheduler = {
+    "type": "OneCycleLR",
+    "max_lr": 5.0e-4,
+    "pct_start": 0.05,
+    "anneal_strategy": "cos",
+    "div_factor": 10.0,
+    "final_div_factor": 100.0,
+}
 
 transform = [
     # Particles are targets if they hit >= 3 layers inside the wedge with pT >= 0.5 GeV.
-    dict(type="PhiWedgeCrop", width=wedge_width, min_layers=3, min_pt=0.5),
-    dict(type="ParticleTrackParams", vertex_scale=(1.0, 1.0, 50.0)),
-    dict(type="Standardize", key="coord", center=hit_center, scale=hit_scale),
-    dict(type="Standardize", key="particle", center=particle_center, scale=particle_scale),
-    dict(type="ToTensor"),
-    dict(
-        type="Collect",
-        keys=("coord", "particle", "instance_particle"),
-        offset_keys_dict=dict(offset="coord", particle_offset="particle"),
-        feat_keys=("coord",),
-    ),
+    {"type": "PhiWedgeCrop", "width": wedge_width, "min_layers": 3, "min_pt": 0.5},
+    {"type": "ParticleTrackParams", "vertex_scale": (1.0, 1.0, 50.0)},
+    {"type": "Standardize", "key": "coord", "center": hit_center, "scale": hit_scale},
+    {
+        "type": "Standardize",
+        "key": "particle",
+        "center": particle_center,
+        "scale": particle_scale,
+    },
+    {"type": "ToTensor"},
+    {
+        "type": "Collect",
+        "keys": ("coord", "particle", "instance_particle"),
+        "offset_keys_dict": {"offset": "coord", "particle_offset": "particle"},
+        "feat_keys": ("coord",),
+    },
 ]
 
-data = dict(
-    train=dict(
-        type="ColliderMLTrackerIterableDataset",
-        data_root=None,
-        configs=("ttbar_pu0",),
-        shards=(0, 190),
-        transform=transform,
-        samples_per_event=4,
-        min_points=8,
-        shuffle_buffer_size=2048,
-    ),
-    val=dict(
-        type="ColliderMLTrackerDataset",
-        data_root=None,
-        configs=("ttbar_pu0",),
-        shards=(190, 191),
-        max_events=1024,
-        transform=transform,
-        min_points=8,
-    ),
-)
+data = {
+    "train": {
+        "type": "ColliderMLTrackerIterableDataset",
+        "data_root": None,
+        "configs": ("ttbar_pu0",),
+        "shards": (0, 190),
+        "transform": transform,
+        "samples_per_event": 4,
+        "min_points": 8,
+        "shuffle_buffer_size": 2048,
+    },
+    "val": {
+        "type": "ColliderMLTrackerDataset",
+        "data_root": None,
+        "configs": ("ttbar_pu0",),
+        "shards": (190, 191),
+        "max_events": 1024,
+        "transform": transform,
+        "min_points": 8,
+    },
+}
 
 hooks = [
-    dict(type="CheckpointLoader"),
-    dict(type="IterationTimer", warmup_iter=2),
-    dict(type="InformationWriter", log_frequency=50),
-    dict(
-        type="SetFlowEvaluator",
-        every_n_steps=eval_every,
-        sample_batches=4,
-        num_steps=32,
-        hit_scale=hit_scale,
-        particle_scale=particle_scale,
-    ),
-    dict(type="CheckpointSaver", save_freq=eval_every, evaluator_every_n_steps=eval_every),
+    {"type": "CheckpointLoader"},
+    {"type": "IterationTimer", "warmup_iter": 2},
+    {"type": "InformationWriter", "log_frequency": 50},
+    {
+        "type": "SetFlowEvaluator",
+        "every_n_steps": eval_every,
+        "sample_batches": 4,
+        "num_steps": 32,
+        "hit_scale": hit_scale,
+        "particle_scale": particle_scale,
+    },
+    {
+        "type": "CheckpointSaver",
+        "save_freq": eval_every,
+        "evaluator_every_n_steps": eval_every,
+    },
 ]
 
-train = dict(type="DefaultTrainer")
+train = {"type": "DefaultTrainer"}

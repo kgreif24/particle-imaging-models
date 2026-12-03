@@ -19,19 +19,30 @@ particle_center = (0.0, 0.0, 0.0, 1.4, 0.0, 0.0)
 particle_scale = (1.1, 1.65, 0.3, 2.4, 1.8, 1.45)
 
 transform = [
-    dict(type="PhiWedgeCrop", width=wedge_width, min_layers=3, min_pt=0.5),
-    dict(type="ParticleTrackParams", vertex_scale=(1.0, 1.0, 50.0)),
-    dict(type="Standardize", key="coord", center=hit_center, scale=hit_scale),
-    dict(type="Standardize", key="particle", center=particle_center, scale=particle_scale),
-    dict(type="PairedNoise", key="coord", out_key="hit_noise"),
-    dict(type="PairedNoise", key="particle", out_key="particle_noise"),
-    dict(type="ToTensor"),
-    dict(
-        type="Collect",
-        keys=("coord", "particle", "instance_particle", "hit_noise", "particle_noise"),
-        offset_keys_dict=dict(offset="coord", particle_offset="particle"),
-        feat_keys=("coord",),
-    ),
+    {"type": "PhiWedgeCrop", "width": wedge_width, "min_layers": 3, "min_pt": 0.5},
+    {"type": "ParticleTrackParams", "vertex_scale": (1.0, 1.0, 50.0)},
+    {"type": "Standardize", "key": "coord", "center": hit_center, "scale": hit_scale},
+    {
+        "type": "Standardize",
+        "key": "particle",
+        "center": particle_center,
+        "scale": particle_scale,
+    },
+    {"type": "PairedNoise", "key": "coord", "out_key": "hit_noise"},
+    {"type": "PairedNoise", "key": "particle", "out_key": "particle_noise"},
+    {"type": "ToTensor"},
+    {
+        "type": "Collect",
+        "keys": (
+            "coord",
+            "particle",
+            "instance_particle",
+            "hit_noise",
+            "particle_noise",
+        ),
+        "offset_keys_dict": {"offset": "coord", "particle_offset": "particle"},
+        "feat_keys": ("coord",),
+    },
 ]
 
-data = dict(train=dict(transform=transform), val=dict(transform=transform))
+data = {"train": {"transform": transform}, "val": {"transform": transform}}

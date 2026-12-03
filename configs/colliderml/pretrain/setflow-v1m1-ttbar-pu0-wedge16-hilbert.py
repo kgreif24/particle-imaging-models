@@ -8,4 +8,4 @@ with the unordered recipe; compare on the sampled ``val/*`` metrics.
 
 _base_ = ["./setflow-v1m1-ttbar-pu0-wedge16.py"]
 
-model = dict(hit_order="hilbert")
+model = {"hit_order": "hilbert"}
