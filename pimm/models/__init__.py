@@ -21,3 +21,6 @@ from .polarmae import *
 from .panda_v2 import *
 from .classifier import *
 from .next import KekicSparseResNet
+
+# Multi-task set generation
+from .setflow import *

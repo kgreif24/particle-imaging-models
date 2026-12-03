@@ -8,3 +8,4 @@ from .multiview import *
 from .instance import *
 from .detector import *
 from .preparation import SonataPreparation
+from .collider import *
