@@ -25,6 +25,7 @@ outputs/
 **/exp/
 scripts/slurm/**
 benchmarks/
+model_repo
 # autoresearch artifacts
 results.tsv
 run.log
