@@ -247,6 +247,10 @@ class SetFlow(nn.Module):
         """Extra inputs of a batch, handed to the other hooks; ``None`` here."""
         return None
 
+    def _hit_tokens(self, hit, batch, context):
+        """Embedding of the kept hits (before rank, time and set embeddings)."""
+        return self.hit_embed(hit)
+
     def _context_tokens(self, context) -> tuple[torch.Tensor, torch.Tensor] | None:
         """Extra context tokens ``(tokens, batch)`` for the transformer, or ``None``."""
         return None
@@ -268,7 +272,7 @@ class SetFlow(nn.Module):
     ):
         """Predicted velocity of every hit and particle; zero for absent ones."""
         hit_keep, particle_keep = hit_role != ABSENT, particle_role != ABSENT
-        hit_tokens = self.hit_embed(hit[hit_keep])
+        hit_tokens = self._hit_tokens(hit[hit_keep], hit_batch[hit_keep], context)
         if self.rank_embed is not None:
             assert hit_rank is not None, "an ordered model needs hit_rank"
             hit_tokens = hit_tokens + self.rank_embed(hit_rank[hit_keep][:, None])

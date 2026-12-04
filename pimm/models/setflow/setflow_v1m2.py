@@ -12,9 +12,11 @@ model adds three independent options, all off by default (which gives
     sensors at every flow time, unlike a velocity, and the last sampling step
     returns the prediction itself.
 
-``sensor_pointer=True`` (needs ``hit_prediction="x"`` and sensors in the batch)
+``sensor_pointer=True`` (needs the sensors in the batch)
     The predicted hit is pulled onto the sensors of the batch. The head first
-    predicts a free point ``p``. Each of the ``pointer_candidates`` sensors
+    predicts a free point ``p``: its output with ``hit_prediction="x"``, the
+    clean hit that its velocity implies, ``x_t + (1 - t) * v``, with ``"v"``.
+    Each of the ``pointer_candidates`` sensors
     nearest to ``p`` offers its own nearest point to ``p``, and the prediction
     is ``p + g * (sum_j w_j * point_j - p)``. The weights ``w`` are a softmax
     over the candidates of ``-sharpness * distance^2`` (plus, with
@@ -23,6 +25,12 @@ model adds three independent options, all off by default (which gives
     The model so picks a sensor from the list it is given, as from a code
     book, but the output stays a space point and no sensor is stored in the
     weights: another detector is another list.
+
+``sensor_features=True``
+    Every hit token is told where the sensors nearest to its current (noisy)
+    position are: the offsets to the ``feature_sensors`` nearest sensors,
+    nearest first, on a logarithmic scale. This is a local, compressed view
+    of the geometry that costs no extra tokens.
 
 ``sensor_tokens=True``
     Every sensor of a sample also enters the transformer as a context token.
@@ -60,8 +68,9 @@ class SetFlowGeometry(SetFlow):
 
     Args:
         hit_prediction: ``"v"`` (velocity, as ``SetFlow-v1m1``) or ``"x"`` (clean hit).
-        time_eps: With ``"x"``, the loss is ``|x - x_true|^2 / max(1 - t, time_eps)^2``:
-            the velocity loss, with its weight capped near ``t = 1``.
+        time_eps: With ``"x"`` or the pointer, the hit loss is
+            ``|x - x_true|^2 / max(1 - t, time_eps)^2`` for the predicted clean
+            hit ``x``: the velocity loss, with its weight capped near ``t = 1``.
         sensor_pointer: Pull predicted hits onto the sensors of the batch.
         pointer_candidates: Number of nearest sensors a hit chooses among.
         pointer_keys: Add a learned hit-sensor match to the candidate weights.
@@ -74,6 +83,10 @@ class SetFlowGeometry(SetFlow):
         metric_scale: Physical size of one unit of each normalised hit
             coordinate (the ``scale`` of the hits' ``Standardize``), so that
             distances to sensors are isotropic.
+        sensor_features: Add the offsets to the nearest sensors to every hit token.
+        feature_sensors: Number of nearest sensors described to a hit.
+        feature_unit: Offset, in the units of ``metric_scale``, below which the
+            offset features are linear and above which they are logarithmic.
         sensor_tokens: Add one context token per sensor to the transformer.
 
     The remaining arguments are those of :class:`SetFlow`.
@@ -92,14 +105,15 @@ class SetFlowGeometry(SetFlow):
         pointer_loss_weight=0.0,
         snap_unit=10.0,
         metric_scale=(1.0, 1.0, 1.0),
+        sensor_features=False,
+        feature_sensors=4,
+        feature_unit=1.0,
         sensor_tokens=False,
         **kwargs,
     ):
         super().__init__(**kwargs)
         if hit_prediction not in ("v", "x"):
             raise ValueError(f"Unknown hit_prediction {hit_prediction!r}")
-        if sensor_pointer and hit_prediction != "x":
-            raise ValueError('sensor_pointer needs hit_prediction="x"')
         self.hit_prediction = hit_prediction
         self.time_eps = float(time_eps)
         self.sensor_pointer = bool(sensor_pointer)
@@ -108,6 +122,9 @@ class SetFlowGeometry(SetFlow):
         self.pointer_dim = int(pointer_dim)
         self.pointer_loss_weight = float(pointer_loss_weight)
         self.snap_unit = float(snap_unit)
+        self.sensor_features = bool(sensor_features)
+        self.feature_sensors = int(feature_sensors)
+        self.feature_unit = float(feature_unit)
         self.sensor_tokens = bool(sensor_tokens)
         self.register_buffer(
             "metric", torch.tensor(metric_scale).float(), persistent=False
@@ -122,6 +139,16 @@ class SetFlowGeometry(SetFlow):
             # Log sharpness and gate logit of the pull, per hit.
             self.pointer_head = self._head(embed_dim, 2)
             added.append(self.pointer_head)
+        if self.sensor_features:
+            # asinh offsets span about +-8 from a micron to the size of the detector.
+            self.feature_embed = FourierEmbed(
+                3 * self.feature_sensors,
+                embed_dim,
+                num_bands=8,
+                min_freq=0.05,
+                max_freq=2.0,
+            )
+            added.append(self.feature_embed)
         if self.sensor_tokens:
             # Centre and half sides; the dual vectors repeat them.
             self.sensor_embed = FourierEmbed(9, embed_dim, **bands)
@@ -147,7 +174,7 @@ class SetFlowGeometry(SetFlow):
 
     def _context(self, input_dict):
         if "sensor" not in input_dict:
-            if self.sensor_pointer or self.sensor_tokens:
+            if self.sensor_pointer or self.sensor_tokens or self.sensor_features:
                 raise KeyError(
                     "This model needs `sensor` and `sensor_offset` in the batch"
                 )
@@ -166,6 +193,24 @@ class SetFlowGeometry(SetFlow):
             )
         return context
 
+    def _hit_tokens(self, hit, batch, context):
+        tokens = super()._hit_tokens(hit, batch, context)
+        if not self.sensor_features:
+            return tokens
+        sensor = context["sensor"]
+        hit = hit.float()
+        index, _ = nearest_sensors(
+            hit,
+            batch,
+            sensor,
+            context["sensor_offset"],
+            self.metric,
+            k=self.feature_sensors,
+        )
+        offset = project_to_sensor(hit[:, None], sensor[index]) - hit[:, None]
+        offset = torch.asinh(offset * (self.metric / self.feature_unit))
+        return tokens + self.feature_embed(offset.flatten(1))
+
     def _context_tokens(self, context):
         if not self.sensor_tokens:
             return None
@@ -180,20 +225,24 @@ class SetFlowGeometry(SetFlow):
 
     def _hit_velocity(self, tokens, hit, time, batch, context, context_tokens):
         out = self.hit_head(tokens)
-        if self.hit_prediction == "v":
+        direct = self.hit_prediction == "x"
+        if not direct and not self.sensor_pointer:
             return out
         # Only targets (t < 1) have a velocity; context hits stay where they are.
         target = time < 1
-        clean = out[target]
+        remaining = (1 - time[target]).clamp(min=1e-6)[:, None]
+        free = out[target] if direct else hit[target] + remaining * out[target]
+        clean = free
         if self.sensor_pointer:
             clean = self._pull(
-                tokens[target], clean, batch[target], context, context_tokens
+                tokens[target], free, batch[target], context, context_tokens
             )
             context["pointer_target"] = target
         velocity = torch.zeros_like(out)
-        velocity[target] = (clean - hit[target]) / (1 - time[target]).clamp(min=1e-6)[
-            :, None
-        ]
+        if direct:
+            velocity[target] = (clean - hit[target]) / remaining
+        else:
+            velocity[target] = out[target] + (clean - free) / remaining
         return velocity
 
     def _pull(self, tokens, point, batch, context, context_tokens):
@@ -212,21 +261,22 @@ class SetFlowGeometry(SetFlow):
             ((point[:, None] - offered) * (self.metric / self.snap_unit)).pow(2).sum(-1)
         )
         log_sharpness, gate = self.pointer_head(tokens).unbind(dim=1)
-        logits = -log_sharpness.clamp(-10, 12).exp()[:, None] * distance2
+        sharpness = log_sharpness.clamp(-10, 12).exp()[:, None]
+        match = 0.0
         if self.pointer_keys:
             source = context_tokens if self.sensor_tokens else sensor[:, :9]
             keys = self.pointer_key(source)[index]  # (n, K, pointer_dim)
             query = self.pointer_query(tokens)
-            logits = logits + (query[:, None] * keys).sum(-1) / math.sqrt(
-                self.pointer_dim
-            )
-        weight = logits.softmax(dim=1)
+            match = (query[:, None] * keys).sum(-1) / math.sqrt(self.pointer_dim)
+        weight = (match - sharpness * distance2).softmax(dim=1)
         pulled = (weight[..., None] * offered).sum(dim=1)
-        context["pointer"] = (logits, index)
+        # The pointer loss teaches which candidate to choose, not where the free
+        # point goes: that would pull it from the mean towards the likeliest sensor.
+        context["pointer"] = (match - sharpness * distance2.detach(), index)
         return point + gate.sigmoid()[:, None] * (pulled - point)
 
     def _loss_weight(self, name, time):
-        if name != "hit" or self.hit_prediction == "v":
+        if name != "hit" or not (self.hit_prediction == "x" or self.sensor_pointer):
             return 1.0
         # (x - x_true)^2 / (1 - t)^2 becomes (x - x_true)^2 / max(1 - t, eps)^2.
         return ((1 - time) / (1 - time).clamp(min=self.time_eps)).pow(2)

@@ -277,7 +277,13 @@ VARIANTS = {
         "pointer_loss_weight": 1.0,
         "sensor_tokens": True,
     },
+    "v-pointer": {
+        "sensor_pointer": True,
+        "pointer_keys": True,
+        "pointer_loss_weight": 1.0,
+    },
     "v-tokens": {"sensor_tokens": True},
+    "v-features": {"sensor_features": True},
 }
 
 
@@ -290,7 +296,7 @@ def test_every_task_trains_every_parameter(geometry_file, variant, task):
     output["loss"].backward()
     # As for SetFlow-v1m1: no parameter may drop out of the graph.
     assert all(p.grad is not None for p in model.parameters())
-    if "pointer" in VARIANTS[variant] or "pointer_keys" in VARIANTS[variant]:
+    if VARIANTS[variant].get("sensor_pointer"):
         assert 0 <= output["pointer_acc"] <= output["pointer_offered"] <= 1
 
 
@@ -313,7 +319,8 @@ def test_x_prediction_loss_is_the_capped_velocity_loss(geometry_file):
     assert output["hit_loss"].item() == pytest.approx(expected.mean().item(), rel=1e-3)
 
 
-def test_sharp_pointer_and_snap_put_hits_on_sensors(geometry_file):
+@pytest.mark.parametrize("prediction", ["x", "v"])
+def test_sharp_pointer_and_snap_put_hits_on_sensors(geometry_file, prediction):
     batch = _toy_batch(geometry_file)
     hit_batch = offset2batch(batch["offset"])
     metric = torch.tensor(SCALE)
@@ -324,7 +331,7 @@ def test_sharp_pointer_and_snap_put_hits_on_sensors(geometry_file):
         )[1]
 
     model = _toy_model(
-        hit_prediction="x", sensor_pointer=True, hit_order="hilbert"
+        hit_prediction=prediction, sensor_pointer=True, hit_order="hilbert"
     ).eval()
     generator = torch.Generator().manual_seed(0)
     kwargs = {"num_steps": 3, "sampler": "euler"}
