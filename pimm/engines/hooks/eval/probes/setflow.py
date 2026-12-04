@@ -1,5 +1,7 @@
 """Validation hook for SetFlow multi-task flow matching."""
 
+from typing import Any
+
 import torch
 from scipy.optimize import linear_sum_assignment
 
@@ -9,7 +11,6 @@ from pimm.engines.hooks.default import HookBase, get_writer_step, unsharded_val_
 from pimm.engines.hooks.eval.probes.events import rank_zero_evaluation
 from pimm.models.setflow.setflow_v1m1 import TASKS
 from pimm.observability import structured_logger as sl
-
 
 __all__ = ["SetFlowEvaluator"]
 
@@ -69,6 +70,8 @@ class SetFlowEvaluator(HookBase):
         seed: Seed of the evaluation noise.
     """
 
+    trainer: Any  # weak proxy to the trainer, set when the hook is registered
+
     def __init__(
         self,
         every_n_steps=0,
@@ -98,7 +101,9 @@ class SetFlowEvaluator(HookBase):
         if not self._enabled() or self.every_n_steps <= 0:
             return
         info = self.trainer.comm_info
-        if (info["epoch"] * info["iter_per_epoch"] + info["iter"] + 1) % self.every_n_steps == 0:
+        if (
+            info["epoch"] * info["iter_per_epoch"] + info["iter"] + 1
+        ) % self.every_n_steps == 0:
             self.eval()
 
     def after_epoch(self):
@@ -125,7 +130,11 @@ class SetFlowEvaluator(HookBase):
 
         true_hits = split(batch["feat"] * hit_scale, batch["offset"])
         true_particles = split(batch["particle"][:, :columns], batch["particle_offset"])
-        sample_kwargs = dict(num_steps=self.num_steps, sampler=self.sampler, generator=generator)
+        sample_kwargs = {
+            "num_steps": self.num_steps,
+            "sampler": self.sampler,
+            "generator": generator,
+        }
 
         # Hits left by the particles that the ``sim`` task conditions on.
         if "instance_particle" in batch:
@@ -145,8 +154,12 @@ class SetFlowEvaluator(HookBase):
                     add(f"{task}_track_dist", _nearest(track, fake).item())
 
         with amp:
-            generated = model.sample(batch, "recon", **sample_kwargs)["particle"][:, :columns]
-        for true, fake in zip(true_particles, split(generated, batch["particle_offset"])):
+            generated = model.sample(batch, "recon", **sample_kwargs)["particle"][
+                :, :columns
+            ]
+        for true, fake in zip(
+            true_particles, split(generated, batch["particle_offset"])
+        ):
             if len(true) > 0:
                 add("recon_mae", *_matched_abs_error(fake, true, particle_scale))
 
@@ -158,7 +171,10 @@ class SetFlowEvaluator(HookBase):
             if len(true_hits[index]) > 0 and len(true_hits[other]) > 0:
                 add("ref_chamfer", _chamfer(true_hits[other], true_hits[index]).item())
             if len(track_hits[index]) > 0 and len(true_hits[other]) > 0:
-                add("ref_track_dist", _nearest(track_hits[index], true_hits[other]).item())
+                add(
+                    "ref_track_dist",
+                    _nearest(track_hits[index], true_hits[other]).item(),
+                )
             if len(true_particles[index]) > 0 and len(true_particles[other]) > 0:
                 add(
                     "ref_mae",
@@ -174,7 +190,9 @@ class SetFlowEvaluator(HookBase):
         """Run validation on rank 0 and write ``val/*`` scalars."""
         sl.add_step_tag("evaluation")
         trainer = self.trainer
-        trainer.logger.info(">>>>>>>>>>>>>>>> Start SetFlow Validation >>>>>>>>>>>>>>>>")
+        trainer.logger.info(
+            ">>>>>>>>>>>>>>>> Start SetFlow Validation >>>>>>>>>>>>>>>>"
+        )
         model = unwrap_model(trainer.model)
         model.eval()
         device = trainer.parallel_context.device
@@ -182,7 +200,9 @@ class SetFlowEvaluator(HookBase):
         amp = torch.autocast(
             device_type=device.type,
             enabled=bool(trainer.cfg.enable_amp),
-            dtype=torch.bfloat16 if trainer.cfg.amp_dtype == "bfloat16" else torch.float16,
+            dtype=(
+                torch.bfloat16 if trainer.cfg.amp_dtype == "bfloat16" else torch.float16
+            ),
         )
 
         sums, counts = {}, {}
@@ -192,9 +212,13 @@ class SetFlowEvaluator(HookBase):
             batch = move_batch_to_device(batch, device)
             with amp:
                 for task in TASKS:
-                    loss = model(batch, task=task, generator=generator).get(f"loss_{task}")
+                    loss = model(batch, task=task, generator=generator).get(
+                        f"loss_{task}"
+                    )
                     if loss is not None:
-                        sums[f"loss_{task}"] = sums.get(f"loss_{task}", 0.0) + loss.item()
+                        sums[f"loss_{task}"] = (
+                            sums.get(f"loss_{task}", 0.0) + loss.item()
+                        )
                         counts[f"loss_{task}"] = counts.get(f"loss_{task}", 0) + 1
             if index < self.sample_batches:
                 self._sample_metrics(model, batch, generator, amp, sums, counts)
@@ -202,11 +226,15 @@ class SetFlowEvaluator(HookBase):
         metrics = {}
         for key, total in sums.items():
             if torch.is_tensor(total):  # per-column absolute errors
-                for name, value in zip(self.particle_names, (total / counts[key]).tolist()):
+                for name, value in zip(
+                    self.particle_names, (total / counts[key]).tolist()
+                ):
                     metrics[f"{key}_{name}"] = value
             else:
                 metrics[key] = total / counts[key]
-        task_losses = [metrics[f"loss_{task}"] for task in TASKS if f"loss_{task}" in metrics]
+        task_losses = [
+            metrics[f"loss_{task}"] for task in TASKS if f"loss_{task}" in metrics
+        ]
         if not task_losses:
             trainer.logger.info("SetFlow validation found no targets; skipping.")
             return
@@ -218,6 +246,8 @@ class SetFlowEvaluator(HookBase):
             trainer.logger.info(f"val/{key}: {metrics[key]:.4f}")
             if trainer.writer is not None:
                 trainer.writer.add_scalar(f"val/{key}", metrics[key], step)
-        trainer.logger.info("<<<<<<<<<<<<<<<<< End SetFlow Validation <<<<<<<<<<<<<<<<<")
+        trainer.logger.info(
+            "<<<<<<<<<<<<<<<<< End SetFlow Validation <<<<<<<<<<<<<<<<<"
+        )
         info["current_metric_value"] = -metrics["loss"]
         info["current_metric_name"] = "neg_val_loss"
