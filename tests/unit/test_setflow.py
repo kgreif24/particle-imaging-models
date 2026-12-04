@@ -1,6 +1,7 @@
 import logging
 import math
 from types import SimpleNamespace
+from typing import Any, TypeVar, cast
 
 import numpy as np
 import pytest
@@ -8,33 +9,40 @@ import pytest
 torch = pytest.importorskip("torch")
 pa = pytest.importorskip("pyarrow")
 
-import pyarrow.parquet as pq  # noqa: E402
+import pyarrow.parquet as pq
 
-from pimm.datasets import build_dataset, collate_fn  # noqa: E402
-from pimm.datasets.colliderml import DATASET_DIR  # noqa: E402
-from pimm.datasets.transform.collider import PairedNoise, PhiWedgeCrop  # noqa: E402
-from pimm.engines.hooks.eval.probes.setflow import SetFlowEvaluator  # noqa: E402
-from pimm.models import build_model  # noqa: E402
-from pimm.models.setflow.setflow_v1m1 import (  # noqa: E402
+from pimm.datasets import build_dataset, collate_fn
+from pimm.datasets.colliderml import (
+    DATASET_DIR,
+    ColliderMLTrackerDataset,
+    ColliderMLTrackerIterableDataset,
+)
+from pimm.datasets.transform.collider import PairedNoise, PhiWedgeCrop
+from pimm.engines.hooks.eval.probes.setflow import SetFlowEvaluator
+from pimm.models import build_model
+from pimm.models.setflow.setflow_v1m1 import (
     CONTEXT,
     MASK,
     RECON,
     SIM,
     TARGET,
     TASKS,
+    SetFlow,
 )
+
+DatasetT = TypeVar("DatasetT", ColliderMLTrackerDataset, ColliderMLTrackerIterableDataset)
 
 WIDTH = math.pi / 2
 TRANSFORM = [
-    dict(type="PhiWedgeCrop", width=WIDTH, min_layers=2, min_pt=0.5),
-    dict(type="ParticleTrackParams"),
-    dict(type="ToTensor"),
-    dict(
-        type="Collect",
-        keys=("coord", "particle", "instance_particle"),
-        offset_keys_dict=dict(offset="coord", particle_offset="particle"),
-        feat_keys=("coord",),
-    ),
+    {"type": "PhiWedgeCrop", "width": WIDTH, "min_layers": 2, "min_pt": 0.5},
+    {"type": "ParticleTrackParams"},
+    {"type": "ToTensor"},
+    {
+        "type": "Collect",
+        "keys": ("coord", "particle", "instance_particle"),
+        "offset_keys_dict": {"offset": "coord", "particle_offset": "particle"},
+        "feat_keys": ("coord",),
+    },
 ]
 
 
@@ -88,14 +96,16 @@ def data_root(tmp_path_factory):
     return str(root)
 
 
-def _dataset(data_root, kind, **kwargs):
-    return build_dataset(
-        dict(type=kind, data_root=data_root, configs=("toy_pu0",), transform=TRANSFORM, **kwargs)
-    )
+def _dataset(data_root: str, kind: type[DatasetT], **kwargs: Any) -> DatasetT:
+    """Build a ``kind`` reader over the toy data through the registry."""
+    cfg = {"type": kind.__name__, "data_root": data_root, "configs": ("toy_pu0",)}
+    dataset = build_dataset({**cfg, "transform": TRANSFORM, **kwargs})
+    assert isinstance(dataset, kind)
+    return dataset
 
 
 def test_wedge_crop_selects_hits_and_particles(data_root):
-    dataset = _dataset(data_root, "ColliderMLTrackerDataset", shards=(0, 1))
+    dataset = _dataset(data_root, ColliderMLTrackerDataset, shards=(0, 1))
     event = dataset.get_data(0)
     assert event["coord"].shape == (30, 3)
     assert (event["instance_particle"] >= 0).all()
@@ -117,13 +127,14 @@ def test_wedge_crop_selects_hits_and_particles(data_root):
 
 
 def test_map_dataset_is_deterministic_and_collates(data_root):
-    dataset = _dataset(data_root, "ColliderMLTrackerDataset", shards=(0, 2), min_points=5)
+    dataset = _dataset(data_root, ColliderMLTrackerDataset, shards=(0, 2), min_points=5)
     assert len(dataset) == 16
     first, again = dataset[9], dataset[9]
     assert torch.equal(first["feat"], again["feat"])
     assert first["feat"].shape[0] >= 5
 
     batch = collate_fn([dataset[i] for i in range(4)])
+    assert isinstance(batch, dict)
     assert batch["offset"][-1] == batch["feat"].shape[0]
     assert batch["particle_offset"][-1] == batch["particle"].shape[0]
     assert batch["particle"].shape[1] == 6
@@ -131,7 +142,7 @@ def test_map_dataset_is_deterministic_and_collates(data_root):
 
 def test_stream_repeats_and_reshuffles(data_root):
     stream = _dataset(
-        data_root, "ColliderMLTrackerIterableDataset", shards=(0, 2), min_points=5,
+        data_root, ColliderMLTrackerIterableDataset, shards=(0, 2), min_points=5,
         shuffle_buffer_size=4,
     )
     assert len(stream) == 16
@@ -153,19 +164,21 @@ def _toy_batch(sizes=((7, 2), (12, 0), (5, 3)), seed=0):
     generator = torch.Generator().manual_seed(seed)
     hits = [torch.randn(n, 3, generator=generator) for n, _ in sizes]
     particles = [torch.randn(p, 6, generator=generator) for _, p in sizes]
-    return dict(
-        feat=torch.cat(hits),
-        offset=torch.tensor([n for n, _ in sizes]).cumsum(0),
-        particle=torch.cat(particles),
-        particle_offset=torch.tensor([p for _, p in sizes]).cumsum(0),
-    )
+    return {
+        "feat": torch.cat(hits),
+        "offset": torch.tensor([n for n, _ in sizes]).cumsum(0),
+        "particle": torch.cat(particles),
+        "particle_offset": torch.tensor([p for _, p in sizes]).cumsum(0),
+    }
 
 
-def _toy_model(**kwargs):
+def _toy_model(**kwargs: Any) -> SetFlow:
     torch.manual_seed(0)
     model = build_model(
-        dict(type="SetFlow-v1m1", embed_dim=32, depth=2, num_heads=2, num_bands=4, **kwargs)
+        {"type": "SetFlow-v1m1", "embed_dim": 32, "depth": 2, "num_heads": 2, "num_bands": 4}
+        | kwargs
     )
+    assert isinstance(model, SetFlow)
     # The heads start at zero; give them weights so outputs depend on the inputs.
     for head in (model.hit_head, model.particle_head):
         torch.nn.init.normal_(head[-1].weight, std=0.1)
@@ -180,6 +193,7 @@ def test_hit_rank_orders_each_role_of_each_sample():
     generator = torch.Generator().manual_seed(0)
     hit_role, _ = model._roles(task, hit, hit_batch, particle_batch, size, generator)
     rank = model._hit_rank(hit, hit_batch, hit_role, size)
+    assert rank is not None
 
     assert len(hit_role[hit_batch == 1].unique()) == 2  # the masked sample has both roles
     for sample in range(size):
@@ -197,6 +211,7 @@ def test_hit_rank_orders_each_role_of_each_sample():
     line[:, 0] = torch.tensor([0.9, 0.1, 0.5, 0.3, 0.7])
     zeros = torch.zeros(5, dtype=torch.long)
     rank = _toy_model(hit_order="z")._hit_rank(line, zeros, zeros + TARGET, 1)
+    assert rank is not None
     assert torch.equal(rank.argsort(), line[:, 0].argsort())
 
 
@@ -268,28 +283,29 @@ def test_samples_do_not_see_each_other():
         )
 
     with torch.no_grad():
-        hit_a, particle_a = velocities(batch)
-        hit_b, particle_b = velocities(other)
+        _, particle_a = velocities(batch)
+        _, particle_b = velocities(other)
     torch.testing.assert_close(particle_a[:2], particle_b[:2], atol=1e-5, rtol=1e-4)
     assert not torch.allclose(particle_a[2:], particle_b[2:], atol=1e-5)
 
 
 def test_evaluator_scores_every_task_and_sampled_sets(data_root):
-    dataset = _dataset(data_root, "ColliderMLTrackerDataset", shards=(0, 2), min_points=5)
+    dataset = _dataset(data_root, ColliderMLTrackerDataset, shards=(0, 2), min_points=5)
     loader = torch.utils.data.DataLoader(dataset, batch_size=8, collate_fn=collate_fn)
     model = _toy_model(hit_order="hilbert").train()
     scalars = {}
     writer = SimpleNamespace(add_scalar=lambda key, value, step: scalars.update({key: value}))
     hook = SetFlowEvaluator(sample_batches=1, num_steps=2, hit_scale=(2.0, 2.0, 2.0))
-    hook.trainer = SimpleNamespace(
+    trainer = SimpleNamespace(
         cfg=SimpleNamespace(enable_amp=False, amp_dtype="bfloat16", evaluate=True),
         val_loader=loader,
         model=model,
         logger=logging.getLogger("test_setflow"),
         writer=writer,
-        comm_info=dict(epoch=0, iter=0, iter_per_epoch=1),
+        comm_info={"epoch": 0, "iter": 0, "iter_per_epoch": 1},
         parallel_context=SimpleNamespace(device=torch.device("cpu")),
     )
+    hook.trainer = cast(Any, trainer)  # HookBase declares ``trainer = None``
     hook.eval()
 
     expected = {f"val/loss_{task}" for task in TASKS} | {
@@ -300,7 +316,7 @@ def test_evaluator_scores_every_task_and_sampled_sets(data_root):
     }  # fmt: skip
     assert set(scalars) == expected
     assert all(np.isfinite(value) for value in scalars.values())
-    assert hook.trainer.comm_info["current_metric_value"] == -scalars["val/loss"]
+    assert trainer.comm_info["current_metric_value"] == -scalars["val/loss"]
     assert model.training  # the hook leaves the model as it found it
 
     # The reference compares the true hits of neighbouring samples, in physical units.
