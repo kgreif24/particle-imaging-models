@@ -114,7 +114,7 @@ An event has `coord` (N, 3) in mm, `time`, `layer`, `instance_particle` (the row
 | `min_points` | `1` | redraw or skip samples with fewer hits after the transforms |
 | `samples_per_epoch` | events × `samples_per_event` | epoch length of the stream |
 
-The recipe `colliderml/pretrain/setflow-v1m1-ttbar-pu0-wedge16` trains `SetFlow-v1m1` on these wedges with unordered hits. Two variants change how a noisy hit learns which hit to become: `-hilbert` orders the hits along a Hilbert curve and tells every hit its position on it, and `-paired` uses `PairedNoise`.
+The recipe `colliderml/pretrain/setflow-v1m1-ttbar-pu0-wedge16` trains `SetFlow-v1m1` on these wedges with unordered hits. Two variants change how a noisy hit learns which hit to become: `-hilbert` orders the hits along a Hilbert curve and tells every hit its position on it, and `-paired` uses `PairedNoise`. Besides `SetFlowEvaluator`, the recipe runs `PanopticProbeEvaluator`, which trains linear probes on the frozen hit features of `SetFlow.encode` (all hits as context, no particles) to separate the hits of the target particles (things) from the rest (stuff) and to group them into tracks, and logs `val/panoptic_probe/*` (ARI, PQ, track PQ/RQ/SQ, thing F1).
 
 ## Your own format
 
