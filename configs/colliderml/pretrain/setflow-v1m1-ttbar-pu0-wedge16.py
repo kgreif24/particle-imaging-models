@@ -113,7 +113,7 @@ hooks = [
     {
         "type": "SetFlowEvaluator",
         "every_n_steps": eval_every,
-        "sample_batches": 4,
+        "sample_batches": 8,
         "num_steps": 32,
         "hit_scale": hit_scale,
         "particle_scale": particle_scale,
