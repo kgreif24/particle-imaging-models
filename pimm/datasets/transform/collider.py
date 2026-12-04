@@ -1,12 +1,14 @@
 """Transforms for collider tracker events (see ``pimm/datasets/colliderml.py``)."""
 
+import os
+
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 from scipy.spatial.distance import cdist
 
 from .common import TRANSFORMS, index_operator
 
-__all__ = ["PairedNoise", "ParticleTrackParams", "PhiWedgeCrop", "Standardize"]
+__all__ = ["PairedNoise", "ParticleTrackParams", "PhiWedgeCrop", "SensorSurfaces", "Standardize"]
 
 _PARTICLE_KEYS = (
     "particle_momentum",
@@ -172,4 +174,108 @@ class PairedNoise:
             paired[cols] = noise[rows]
             noise = paired
         data_dict[self.out_key] = noise
+        return data_dict
+
+
+@TRANSFORMS.register_module()
+class SensorSurfaces:
+    """Add the detector sensors that a phi wedge can see, as a set of flat rectangles.
+
+    Run after :class:`PhiWedgeCrop`. Reads the sensor file written by
+    ``pimm/datasets/preprocessing/colliderml_surfaces.py``, keeps the sensors
+    whose azimuthal range overlaps the wedge, and expresses them in the
+    coordinates of the standardised hits (rotated into the wedge frame, then
+    ``(x - center) / scale``). Adds::
+
+        sensor        (M, 15) float32  centre, half sides A and B, dual vectors A*, B*
+        sensor_layer  (M, 1)  int64    ``layer`` of each sensor (bookkeeping, for metrics)
+        hit_sensor    (N, 1)  int64    row of ``sensor`` each hit lies on; -1 if not listed
+
+    A sensor is the set ``centre + a * A + b * B`` with ``|a|, |b| <= 1``. The
+    dual vectors give a point's coordinates on it, ``a = (x - centre) . A*``
+    and ``b = (x - centre) . B*``; clipping them to ``[-1, 1]`` yields the
+    nearest point of the sensor in physical space, whatever ``scale`` is. A
+    line sensor has ``B = B* = 0``. The sensors are a description of the
+    detector and carry no ids: a model that takes them as input can be handed
+    another detector's sensors.
+
+    Args:
+        width: Opening angle of the wedge in radians (as in ``PhiWedgeCrop``).
+        center, scale: Standardisation of the hit coordinates (as in ``Standardize``).
+        geometry_file: Sensor file; ``None`` reads
+            ``$COLLIDERML_DATA_DIR/derived/odd_tracker_surfaces.npz``.
+        rotate: Whether ``PhiWedgeCrop`` rotated the event into the wedge frame.
+    """
+
+    _cache: dict = {}
+
+    def __init__(self, width, center, scale, geometry_file=None, rotate=True):
+        self.width = float(width)
+        self.center = np.asarray(center, dtype=np.float64)
+        self.scale = np.asarray(scale, dtype=np.float64)
+        self.geometry_file = geometry_file
+        self.rotate = bool(rotate)
+
+    def _geometry(self):
+        """Sensor arrays of the file, loaded once per process."""
+        path = self.geometry_file
+        if path is None:
+            path = os.path.join(
+                os.environ["COLLIDERML_DATA_DIR"], "derived", "odd_tracker_surfaces.npz"
+            )
+        if path not in self._cache:
+            with np.load(path) as data:
+                geometry = {name: data[name] for name in data.files}
+            half_u = geometry["half_u"][:, None] * geometry["axis_u"]
+            half_v = geometry["half_v"][:, None] * geometry["axis_v"]
+            center = geometry["center"]
+            phi = np.arctan2(center[:, 1], center[:, 0])
+            corners = np.stack(
+                [center + i * half_u + j * half_v for i in (-1, 1) for j in (-1, 1)], axis=1
+            )
+            corner_phi = np.arctan2(corners[..., 1], corners[..., 0]) - phi[:, None]
+            geometry["phi"] = phi
+            geometry["phi_span"] = np.abs((corner_phi + np.pi) % (2 * np.pi) - np.pi).max(axis=1)
+            self._cache[path] = geometry
+        return self._cache[path]
+
+    def __call__(self, data_dict):
+        # Imported here: the preprocessing module imports the dataset package.
+        from pimm.datasets.preprocessing.colliderml_surfaces import _SURFACE_BASE, sensor_key
+
+        geometry = self._geometry()
+        phi_center = data_dict["wedge_phi"]
+        dphi = (geometry["phi"] - phi_center + np.pi) % (2 * np.pi) - np.pi
+        rows = np.flatnonzero(np.abs(dphi) < 0.5 * self.width + geometry["phi_span"])
+
+        rotation = np.eye(3)
+        if self.rotate:
+            c, s = np.cos(phi_center), np.sin(phi_center)
+            rotation = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+        axis_u = geometry["axis_u"][rows] @ rotation
+        axis_v = geometry["axis_v"][rows] @ rotation
+        half_u = geometry["half_u"][rows, None]
+        half_v = geometry["half_v"][rows, None]
+        flat = half_v > 0
+        data_dict["sensor"] = np.concatenate(
+            [
+                (geometry["center"][rows] @ rotation - self.center) / self.scale,
+                half_u * axis_u / self.scale,
+                half_v * axis_v / self.scale,
+                axis_u * self.scale / half_u,
+                np.where(flat, axis_v * self.scale / np.where(flat, half_v, 1.0), 0.0),
+            ],
+            axis=1,
+        ).astype(np.float32)
+        data_dict["sensor_layer"] = (geometry["key"][rows] // _SURFACE_BASE)[:, None]
+
+        # Row of each hit's sensor among the kept ones.
+        keys = sensor_key(data_dict["layer"][:, 0], data_dict["surface"][:, 0])
+        position = np.minimum(np.searchsorted(geometry["key"], keys), len(geometry["key"]) - 1)
+        local = np.full(len(geometry["key"]), -1, dtype=np.int64)
+        local[rows] = np.arange(len(rows))
+        hit_sensor = np.where(geometry["key"][position] == keys, local[position], -1)
+        data_dict["hit_sensor"] = hit_sensor[:, None]
+        if "index_valid_keys" in data_dict:
+            data_dict["index_valid_keys"] = [*data_dict["index_valid_keys"], "hit_sensor"]
         return data_dict

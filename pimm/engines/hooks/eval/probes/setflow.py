@@ -9,7 +9,13 @@ from pimm.distributed import move_batch_to_device, unwrap_model
 from pimm.engines.hooks.builder import HOOKS
 from pimm.engines.hooks.default import HookBase, get_writer_step, unsharded_val_loader
 from pimm.engines.hooks.eval.probes.events import rank_zero_evaluation
+from pimm.models.setflow.geometry import (
+    nearest_sensors,
+    project_to_sensor,
+    sensor_starts,
+)
 from pimm.models.setflow.setflow_v1m1 import TASKS
+from pimm.models.utils import offset2batch
 from pimm.observability import structured_logger as sl
 
 __all__ = ["SetFlowEvaluator"]
@@ -24,6 +30,15 @@ def _chamfer(a, b):
 def _nearest(a, b):
     """Mean distance from each point of ``a`` to its nearest point of ``b``."""
     return torch.cdist(a, b).min(dim=1).values.mean()
+
+
+def _shared_fraction(a, b):
+    """Fraction of the labels ``a`` that ``b`` also holds, counted with multiplicity."""
+    size = int(max(a.max(), b.max())) + 1
+    shared = torch.minimum(
+        torch.bincount(a, minlength=size), torch.bincount(b, minlength=size)
+    )
+    return shared.sum().item() / len(a)
 
 
 def _matched_abs_error(a, b, scale):
@@ -56,6 +71,23 @@ class SetFlowEvaluator(HookBase):
       same metrics between the truth of one sample and the truth of another. A generator that ignores
       its context scores about this; conditioning should do better.
 
+    When the batch lists the detector's sensors (``sensor``, ``sensor_offset``
+    and ``hit_sensor``, see ``SensorSurfaces``), the generated hits are also
+    compared with the sensors, for both ``sim`` and ``uncond``:
+
+    - ``val/<task>_surface_dist``: mean distance from a generated hit to the
+      nearest sensor. ``val/<task>_on_surface``: fraction of generated hits
+      within ``surface_tolerance`` of a sensor. ``val/truth_surface_dist`` is
+      the distance for the true hits (zero if the sensor list is right).
+    - ``val/<task>_sensor_match``: fraction of the true hits whose sensor
+      also received a generated hit, counted with multiplicity, when every
+      generated hit is assigned to its nearest sensor.
+      ``val/<task>_layer_match`` is the same per detector layer (it needs
+      ``sensor_layer``), with ``val/ref_layer_match`` as its reference.
+    - ``val/<task>_snap_chamfer``, ``val/<task>_snap_track_dist``: the
+      Chamfer and track distances after moving every generated hit onto its
+      nearest sensor.
+
     Publishes the negative mean task loss as the checkpoint-selection metric.
 
     Args:
@@ -67,6 +99,8 @@ class SetFlowEvaluator(HookBase):
             physical units (the ``scale`` of the ``Standardize`` transform).
         particle_scale: Likewise for particles.
         particle_names: Names of the leading particle columns to report.
+        surface_tolerance: Distance, in the units of ``hit_scale``, below which
+            a generated hit counts as lying on a sensor.
         seed: Seed of the evaluation noise.
     """
 
@@ -82,6 +116,7 @@ class SetFlowEvaluator(HookBase):
         hit_scale=(1.0, 1.0, 1.0),
         particle_scale=(1.0, 1.0, 1.0),
         particle_names=("qopt", "eta", "phi"),
+        surface_tolerance=1.0,
         seed=0,
     ):
         self.every_n_steps = every_n_steps
@@ -92,6 +127,7 @@ class SetFlowEvaluator(HookBase):
         self.hit_scale = tuple(hit_scale)
         self.particle_names = tuple(particle_names)
         self.particle_scale = tuple(particle_scale)[: len(self.particle_names)]
+        self.surface_tolerance = surface_tolerance
         self.seed = seed
 
     def _enabled(self):
@@ -110,6 +146,18 @@ class SetFlowEvaluator(HookBase):
         if self._enabled() and self.every_n_steps == 0:
             self.eval()
 
+    @staticmethod
+    def _nearest_sensor(points, batch, hit_scale):
+        """Row of ``batch["sensor"]`` nearest to each point, and the distance to it."""
+        index, distance = nearest_sensors(
+            points.float(),
+            offset2batch(batch["offset"].long()),
+            batch["sensor"].float(),
+            batch["sensor_offset"],
+            hit_scale,
+        )
+        return index[:, 0], distance[:, 0]
+
     def _sample_metrics(self, model, batch, generator, amp, sums, counts):
         """Accumulate metrics of generated sets for one batch into ``sums``/``counts``.
 
@@ -122,7 +170,9 @@ class SetFlowEvaluator(HookBase):
         columns = len(self.particle_names)
 
         def split(x, offset):
-            return torch.tensor_split(x.float(), offset[:-1].cpu())
+            if x.is_floating_point():
+                x = x.float()
+            return torch.tensor_split(x, offset[:-1].cpu())
 
         def add(key, value, count=1):
             sums[key] = sums.get(key, 0.0) + value
@@ -143,6 +193,23 @@ class SetFlowEvaluator(HookBase):
         else:
             track_hits = [true[:0] for true in true_hits]
 
+        # Sensors of the detector, if the batch lists them.
+        sensor = batch["sensor"].float() if "sensor" in batch else None
+        true_sensor, sensor_layer = [], None
+        if sensor is not None:
+            hit_batch = offset2batch(batch["offset"].long())
+            starts, _ = sensor_starts(batch["sensor_offset"])
+            _, distance = self._nearest_sensor(batch["feat"], batch, hit_scale)
+            add("truth_surface_dist", distance.mean().item())
+            local = batch["hit_sensor"].reshape(-1).long()
+            # Hits on an unlisted sensor get a label of their own.
+            true_sensor = split(
+                torch.where(local >= 0, local + starts[hit_batch], len(sensor)),
+                batch["offset"],
+            )
+            if "sensor_layer" in batch:
+                sensor_layer = batch["sensor_layer"].reshape(-1).long()
+
         for task in ("sim", "uncond"):
             with amp:
                 generated = model.sample(batch, task, **sample_kwargs)["hit"]
@@ -152,6 +219,38 @@ class SetFlowEvaluator(HookBase):
                     add(f"{task}_chamfer", _chamfer(fake, true).item())
                 if len(track) > 0:
                     add(f"{task}_track_dist", _nearest(track, fake).item())
+            if sensor is None:
+                continue
+            index, distance = self._nearest_sensor(generated, batch, hit_scale)
+            snapped = project_to_sensor(generated.float(), sensor[index]) * hit_scale
+            rows = zip(
+                true_hits,
+                track_hits,
+                split(snapped, batch["offset"]),
+                split(distance, batch["offset"]),
+                split(index, batch["offset"]),
+                true_sensor,
+            )
+            for true, track, snap, dist, fake_sensor, real_sensor in rows:
+                if len(true) == 0:
+                    continue
+                add(f"{task}_surface_dist", dist.mean().item())
+                add(
+                    f"{task}_on_surface",
+                    (dist < self.surface_tolerance).float().mean().item(),
+                )
+                add(f"{task}_snap_chamfer", _chamfer(snap, true).item())
+                if len(track) > 0:
+                    add(f"{task}_snap_track_dist", _nearest(track, snap).item())
+                add(f"{task}_sensor_match", _shared_fraction(real_sensor, fake_sensor))
+                if sensor_layer is not None:
+                    unlisted = real_sensor >= len(sensor)
+                    real_layer = sensor_layer[real_sensor.clamp(max=len(sensor) - 1)]
+                    real_layer = torch.where(unlisted, -1, real_layer) + 1
+                    add(
+                        f"{task}_layer_match",
+                        _shared_fraction(real_layer, sensor_layer[fake_sensor] + 1),
+                    )
 
         with amp:
             generated = model.sample(batch, "recon", **sample_kwargs)["particle"][
@@ -175,6 +274,16 @@ class SetFlowEvaluator(HookBase):
                     "ref_track_dist",
                     _nearest(track_hits[index], true_hits[other]).item(),
                 )
+            if (
+                sensor_layer is not None
+                and len(true_hits[index]) > 0
+                and len(true_hits[other]) > 0
+            ):
+                layers = [
+                    sensor_layer[true_sensor[i].clamp(max=len(sensor_layer) - 1)]
+                    for i in (index, other)
+                ]
+                add("ref_layer_match", _shared_fraction(*layers))
             if len(true_particles[index]) > 0 and len(true_particles[other]) > 0:
                 add(
                     "ref_mae",

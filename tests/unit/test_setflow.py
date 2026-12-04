@@ -48,7 +48,10 @@ TRANSFORM = [
 
 def _write_shard(root, config, shard, num_events, rng):
     """Write a tracker_hits and a particles shard in the ColliderML layout."""
-    hits = {k: [] for k in ("x", "y", "z", "time", "particle_id", "volume_id", "layer_id")}
+    hits = {
+        k: []
+        for k in ("x", "y", "z", "time", "particle_id", "volume_id", "layer_id", "surface_id")
+    }
     parts = {
         k: []
         for k in ("particle_id", "pdg_id", "charge", "px", "py", "pz", "vx", "vy", "vz", "primary")
@@ -77,6 +80,7 @@ def _write_shard(root, config, shard, num_events, rng):
         hits["particle_id"].append(ids[owner])
         hits["volume_id"].append(np.full(len(owner), 16, dtype=np.uint8))
         hits["layer_id"].append(np.tile(np.arange(1, 6) * 2, num_particles).astype(np.uint16))
+        hits["surface_id"].append(np.ones(len(owner), dtype=np.uint32))
 
     for table, columns in (("tracker_hits", hits), ("particles", parts)):
         name = f"{config}_{table}"

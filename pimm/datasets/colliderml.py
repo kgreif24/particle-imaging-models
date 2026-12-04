@@ -12,6 +12,7 @@ Both emit one tracker event as a flat dict in physical units::
     coord               (N, 3) float32  measured hit position x, y, z [mm]
     time                (N, 1) float32  hit time [ns]
     layer               (N, 1) int32    volume_id * 1000 + layer_id
+    surface             (N, 1) int32    surface_id of the sensor within its layer
     instance_particle   (N, 1) int64    row of the hit's particle in the particle table
     particle_momentum   (M, 3) float32  px, py, pz at production [GeV]
     particle_vertex     (M, 3) float32  production vertex [mm]
@@ -19,8 +20,9 @@ Both emit one tracker event as a flat dict in physical units::
     particle_pdg        (M,)   int64
     particle_primary    (M,)   bool
 
-``layer`` is detector-specific bookkeeping for defining targets (for example
-"a particle with hits on three layers"); it is not meant as a model input.
+``layer`` and ``surface`` are detector-specific bookkeeping for defining
+targets (for example "a particle with hits on three layers", or the sensor a
+hit lies on); they are not meant as model inputs.
 Cropping, target selection and normalisation are transforms, see
 ``pimm/datasets/transform/collider.py``.
 """
@@ -47,11 +49,11 @@ DATASET_DIR = "CERN__ColliderML-Release-1"
 DATA_DIR_ENV = "COLLIDERML_DATA_DIR"
 
 _HIT_FLOATS = ("x", "y", "z", "time")
-_HIT_COLUMNS = _HIT_FLOATS + ("particle_id", "volume_id", "layer_id")
+_HIT_COLUMNS = _HIT_FLOATS + ("particle_id", "volume_id", "layer_id", "surface_id")
 _PARTICLE_COLUMNS = (
     "particle_id", "pdg_id", "charge", "px", "py", "pz", "vx", "vy", "vz", "primary",
 )
-_HIT_KEYS = ["coord", "time", "layer", "instance_particle"]
+_HIT_KEYS = ["coord", "time", "layer", "surface", "instance_particle"]
 
 
 def _table_dir(data_root, config, table):
@@ -154,6 +156,7 @@ class TrackerShard:
             "coord": stack(hits, ("x", "y", "z")),
             "time": hits["time"].astype(np.float32)[:, None],
             "layer": layer[:, None],
+            "surface": hits["surface_id"].astype(np.int32)[:, None],
             "instance_particle": link[:, None],
             "particle_momentum": stack(particles, ("px", "py", "pz")),
             "particle_vertex": stack(particles, ("vx", "vy", "vz")),
