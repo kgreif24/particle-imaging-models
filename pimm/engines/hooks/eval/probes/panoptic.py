@@ -21,12 +21,13 @@ the stuff hits as one segment of their own class.
 
 from __future__ import annotations
 
-from typing import Any, Sequence
+from collections.abc import Sequence
+from typing import Any
 
 import numpy as np
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from torch import nn
 from torch.nn.utils.rnn import pad_sequence
 
 from pimm.distributed import move_batch_to_device, unwrap_model
@@ -36,7 +37,7 @@ from pimm.engines.hooks.eval.probes.events import rank_zero_evaluation
 from pimm.engines.metrics.panoptic import event_row, summarize_rows
 from pimm.observability import structured_logger as sl
 
-__all__ = ["PanopticProbeEvaluator", "LinearPanopticProbe", "greedy_segment"]
+__all__ = ["LinearPanopticProbe", "PanopticProbeEvaluator", "greedy_segment"]
 
 # Classes of the panoptic metrics: every track is class 0, the stuff is class 1.
 _TRACK, _STUFF = 0, 1
