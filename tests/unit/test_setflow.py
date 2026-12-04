@@ -13,6 +13,7 @@ import pyarrow.parquet as pq  # noqa: E402
 from pimm.datasets import build_dataset, collate_fn  # noqa: E402
 from pimm.datasets.colliderml import DATASET_DIR  # noqa: E402
 from pimm.datasets.transform.collider import PairedNoise, PhiWedgeCrop  # noqa: E402
+from pimm.engines.hooks.eval.probes.panoptic import PanopticProbeEvaluator  # noqa: E402
 from pimm.engines.hooks.eval.probes.setflow import SetFlowEvaluator  # noqa: E402
 from pimm.models import build_model  # noqa: E402
 from pimm.models.setflow.setflow_v1m1 import (  # noqa: E402
@@ -328,3 +329,45 @@ def test_sample_keeps_context_and_fills_targets(hit_order):
     out = model.sample(batch, "recon", num_steps=3, sampler="euler")
     assert torch.equal(out["hit"], batch["feat"])
     assert out["particle"].shape == batch["particle"].shape
+
+
+@pytest.mark.parametrize("hit_order", [None, "hilbert"])
+def test_encode_gives_per_hit_features_of_each_sample_alone(hit_order):
+    model = _toy_model(hit_order=hit_order).eval()
+    batch = _toy_batch()
+    features = model.encode(batch)
+    assert features.shape == (len(batch["feat"]), 32)
+    assert model.encode(batch, layer=0).shape == features.shape
+    assert not torch.allclose(model.encode(batch, layer=0), features)
+    with pytest.raises(ValueError):
+        model.encode(batch, layer=2)
+
+    # Replace the second and third sample; the first sample's features must not change.
+    other = _toy_batch(seed=1)
+    start = int(batch["offset"][0])
+    other["feat"][:start] = batch["feat"][:start]
+    torch.testing.assert_close(model.encode(other)[:start], features[:start])
+
+
+def test_panoptic_probe_runs_on_setflow_features(data_root):
+    dataset = _dataset(data_root, "ColliderMLTrackerDataset", shards=(0, 2), min_points=5)
+    loader = torch.utils.data.DataLoader(dataset, batch_size=4, collate_fn=collate_fn)
+    model = _toy_model(hit_order="hilbert").train()
+    scalars = {}
+    writer = SimpleNamespace(add_scalar=lambda key, value, step: scalars.update({key: value}))
+    hook = PanopticProbeEvaluator(
+        max_train_samples=10, max_test_samples=6, epochs=2, learning_rates=(1e-2,)
+    )
+    hook.trainer = SimpleNamespace(
+        cfg=SimpleNamespace(enable_amp=False, amp_dtype="bfloat16", evaluate=True),
+        val_loader=loader,
+        model=model,
+        logger=logging.getLogger("test_setflow"),
+        writer=writer,
+        comm_info=dict(epoch=0, iter=0, iter_per_epoch=1),
+        parallel_context=SimpleNamespace(device=torch.device("cpu")),
+    )
+    hook.eval()
+    assert "val/panoptic_probe/headline" in scalars
+    assert all(np.isfinite(value) for value in scalars.values())
+    assert model.training

@@ -118,6 +118,9 @@ hooks = [
         "hit_scale": hit_scale,
         "particle_scale": particle_scale,
     },
+    # Linear probe of the hit representation: tracks (the targets above) are
+    # things, the other hits are stuff. Fits on 512 validation wedges, scores 512.
+    {"type": "PanopticProbeEvaluator", "every_n_steps": eval_every},
     {
         "type": "CheckpointSaver",
         "save_freq": eval_every,

@@ -10,6 +10,7 @@ Use evaluator hooks to measure a model on the validation split during training, 
 | `PointClassificationEvaluator` | accuracy and macro precision, recall and F1 of each head | mean macro F1 over the heads |
 | `InstanceSegmentationEvaluator` | instance, detection and class statistics | its configured primary metric |
 | `PretrainEvaluator` | linear-probe metrics on frozen features | mF1 |
+| `PanopticProbeEvaluator` | ARI and panoptic quality of a linear track-segmentation probe on frozen per-hit features (`model.encode`) | not used, unless `set_current_metric=True`: harmonic mean of ARI and PQ |
 | `MAEEvaluator` | reconstruction losses and mask ratio | negative validation loss |
 
 Put the evaluator before `CheckpointSaver` in `hooks`, so that the current metric is available to the saver:

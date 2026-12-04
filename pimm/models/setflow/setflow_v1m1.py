@@ -279,6 +279,45 @@ class SetFlow(nn.Module):
         particle_velocity[particle_keep] = particle_out
         return hit_velocity, particle_velocity
 
+    # -------------------------------------------------------------- features
+
+    @torch.no_grad()
+    def encode(self, input_dict, layer=None):
+        """Per-hit features with every hit as clean context and no particles.
+
+        This is the representation that probes read (see
+        ``PanopticProbeEvaluator``): the network sees only the hits, at flow
+        time 1, so nothing about the truth particles enters.
+
+        Args:
+            input_dict: Packed batch with ``feat`` and ``offset``.
+            layer: Return the output of this block (``0`` is the first);
+                ``None`` returns the final, layer-normalised tokens.
+
+        Returns:
+            ``(N, embed_dim)`` features, in the row order of ``feat``.
+        """
+        if layer is not None and not 0 <= layer < len(self.blocks):
+            raise ValueError(f"layer must be in [0, {len(self.blocks)}) or None, got {layer}")
+        hit = input_dict["feat"].float()
+        offset = input_dict["offset"].long()
+        hit_batch, batch_size = offset2batch(offset), len(offset)
+        x = self.hit_embed(hit) + self.time_embed(hit.new_ones(len(hit))) + self.set_embed[0]
+        if self.rank_embed is not None:
+            hit_role = torch.full_like(hit_batch, CONTEXT)
+            hit_rank = self._hit_rank(hit, hit_batch, hit_role, batch_size)
+            assert hit_rank is not None
+            x = x + self.rank_embed(hit_rank[:, None])
+        if len(x) > 0:
+            # Packed rows are already grouped by sample.
+            lengths = torch.bincount(hit_batch, minlength=batch_size)
+            layout = PackedLayout(lengths[lengths > 0])
+            for index, block in enumerate(self.blocks):
+                x = block(x, layout)
+                if index == layer:
+                    return x
+        return self.norm(x)
+
     # -------------------------------------------------------------- training
 
     def forward(self, input_dict, task=None, generator=None):
