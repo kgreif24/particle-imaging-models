@@ -6,7 +6,7 @@ from scipy.spatial.distance import cdist
 
 from .common import TRANSFORMS, index_operator
 
-__all__ = ["PhiWedgeCrop", "ParticleTrackParams", "Standardize", "PairedNoise"]
+__all__ = ["PairedNoise", "ParticleTrackParams", "PhiWedgeCrop", "Standardize"]
 
 _PARTICLE_KEYS = (
     "particle_momentum",

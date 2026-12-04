@@ -33,10 +33,11 @@ import random
 from collections import OrderedDict
 
 import numpy as np
+import pyarrow.parquet as pq
 import torch
 from torch.utils.data import Dataset, IterableDataset
 
-import pimm.utils.comm as comm
+from pimm.utils import comm
 from pimm.utils.logger import get_root_logger
 
 from .builder import DATASETS
@@ -103,7 +104,6 @@ class TrackerShard:
     """One decoded shard: flat hit and particle arrays plus per-event offsets."""
 
     def __init__(self, config, shard, hits_path, particles_path):
-        import pyarrow.parquet as pq
 
         self.config = config
         self.shard = shard

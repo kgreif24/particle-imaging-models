@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import math
+from typing import cast
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from torch import nn
 
 from pimm.models.utils.misc import DropPath
 
@@ -63,10 +64,11 @@ class PackedAttention(nn.Module):
         q, k, v = self.qkv(x).view(tokens, 3, self.num_heads, self.head_dim).unbind(1)
         q, k = self.q_norm(q), self.k_norm(k)
         if self.enable_flash and x.is_cuda:
+            assert flash_attn_varlen_qkvpacked_func is not None  # set in __init__
             dtype = v.dtype if v.dtype in (torch.float16, torch.bfloat16) else torch.bfloat16
             qkv = torch.stack([q.to(dtype), k.to(dtype), v.to(dtype)], dim=1)
             out = flash_attn_varlen_qkvpacked_func(qkv, layout.cu_seqlens, layout.max_len)
-            out = out.reshape(tokens, dim)
+            out = cast(torch.Tensor, out).reshape(tokens, dim)
         else:
             out = self._padded_attention(q, k.to(q.dtype), v.to(q.dtype), layout)
         return self.proj(out.to(x.dtype))
