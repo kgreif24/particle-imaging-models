@@ -262,28 +262,9 @@ def test_defaults_are_setflow_v1m1(geometry_file):
 
 
 VARIANTS = {
-    "x": {"hit_prediction": "x"},
-    "pointer": {"hit_prediction": "x", "sensor_pointer": True},
-    "keys": {
-        "hit_prediction": "x",
-        "sensor_pointer": True,
-        "pointer_keys": True,
-        "pointer_loss_weight": 1.0,
-    },
-    "tokens": {
-        "hit_prediction": "x",
-        "sensor_pointer": True,
-        "pointer_keys": True,
-        "pointer_loss_weight": 1.0,
-        "sensor_tokens": True,
-    },
-    "v-pointer": {
-        "sensor_pointer": True,
-        "pointer_keys": True,
-        "pointer_loss_weight": 1.0,
-    },
-    "v-tokens": {"sensor_tokens": True},
-    "v-features": {"sensor_features": True},
+    "pointer": {"sensor_pointer": True},
+    "features": {"sensor_features": True},
+    "both": {"sensor_pointer": True, "sensor_features": True},
 }
 
 
@@ -300,27 +281,30 @@ def test_every_task_trains_every_parameter(geometry_file, variant, task):
         assert 0 <= output["pointer_acc"] <= output["pointer_offered"] <= 1
 
 
-def test_x_prediction_loss_is_the_capped_velocity_loss(geometry_file):
-    """With ``x`` the head output is the clean hit, scored as ``|x - x_true|^2 / max(1 - t, eps)^2``."""
-    model = _toy_model(hit_prediction="x", time_eps=0.25)
-    # A constant prediction, so the expected loss is known in closed form.
-    torch.nn.init.zeros_(_last(model.hit_head).weight)
-    constant = torch.tensor([0.3, -0.2, 0.1])
+def test_pointer_caps_the_hit_loss_weight_near_the_end_of_the_flow(geometry_file):
+    """With the pointer the hit loss is ``|x - x_true|^2 / max(1 - t, eps)^2``."""
+    model = _toy_model(sensor_pointer=True, time_eps=0.25)
+    time = torch.tensor([0.0, 0.5, 0.75, 0.9, 1.0])
+    # (v - v_true)^2 = (x - x_true)^2 / (1 - t)^2, so the weight is the ratio of the two.
+    expected = torch.tensor([1.0, 1.0, 1.0, (0.1 / 0.25) ** 2, 0.0])
+    torch.testing.assert_close(model._loss_weight("hit", time), expected)
+    assert model._loss_weight("particle", time) == 1.0
+    assert _toy_model()._loss_weight("hit", time) == 1.0
+
+    # A shut gate leaves the velocity model as it is, apart from that weight.
     with torch.no_grad():
-        _last(model.hit_head).bias.copy_(constant)
+        _last(model.pointer_head).bias.copy_(torch.tensor([0.0, -40.0]))
+    plain = _toy_model()
+    plain.load_state_dict(model.state_dict(), strict=False)
     batch = _toy_batch(geometry_file)
-    output = model(batch, task="uncond", generator=torch.Generator().manual_seed(5))
-    # Redraw the flow times of that call: tasks are fixed, then one time per sample.
-    time = torch.rand(3, generator=torch.Generator().manual_seed(5))
-    time = time[offset2batch(batch["offset"])]
-    expected = (constant - batch["feat"]).pow(2).mean(dim=1) / (1 - time).clamp(
-        min=0.25
-    ) ** 2
-    assert output["hit_loss"].item() == pytest.approx(expected.mean().item(), rel=1e-3)
+    outputs = [
+        m.sample(batch, "sim", num_steps=2, generator=torch.Generator().manual_seed(2))
+        for m in (model.eval(), plain.eval())
+    ]
+    torch.testing.assert_close(outputs[0]["hit"], outputs[1]["hit"], atol=1e-5, rtol=0)
 
 
-@pytest.mark.parametrize("prediction", ["x", "v"])
-def test_sharp_pointer_and_snap_put_hits_on_sensors(geometry_file, prediction):
+def test_sharp_pointer_and_snap_put_hits_on_sensors(geometry_file):
     batch = _toy_batch(geometry_file)
     hit_batch = offset2batch(batch["offset"])
     metric = torch.tensor(SCALE)
@@ -330,9 +314,7 @@ def test_sharp_pointer_and_snap_put_hits_on_sensors(geometry_file, prediction):
             hits, hit_batch, batch["sensor"], batch["sensor_offset"], metric
         )[1]
 
-    model = _toy_model(
-        hit_prediction=prediction, sensor_pointer=True, hit_order="hilbert"
-    ).eval()
+    model = _toy_model(sensor_pointer=True, hit_order="hilbert").eval()
     generator = torch.Generator().manual_seed(0)
     kwargs = {"num_steps": 3, "sampler": "euler"}
     loose = model.sample(batch, "uncond", generator=generator, **kwargs)["hit"]
@@ -365,7 +347,7 @@ def test_evaluator_scores_hits_against_sensors(geometry_file):
         _toy_batch(geometry_file, seeds=(0, 1, 2)),
         _toy_batch(geometry_file, seeds=(3, 4)),
     ]
-    model = _toy_model(hit_prediction="x", sensor_pointer=True, hit_order="hilbert")
+    model = _toy_model(sensor_pointer=True, sensor_features=True, hit_order="hilbert")
     scalars = {}
     writer = SimpleNamespace(
         add_scalar=lambda key, value, step: scalars.update({key: value})

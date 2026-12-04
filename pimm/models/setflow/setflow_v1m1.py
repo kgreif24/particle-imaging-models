@@ -251,11 +251,7 @@ class SetFlow(nn.Module):
         """Embedding of the kept hits (before rank, time and set embeddings)."""
         return self.hit_embed(hit)
 
-    def _context_tokens(self, context) -> tuple[torch.Tensor, torch.Tensor] | None:
-        """Extra context tokens ``(tokens, batch)`` for the transformer, or ``None``."""
-        return None
-
-    def _hit_velocity(self, tokens, hit, time, batch, context, context_tokens):
+    def _hit_velocity(self, tokens, hit, time, batch, context):
         """Velocity of the kept hits from their output tokens."""
         return self.hit_head(tokens)
 
@@ -285,9 +281,6 @@ class SetFlow(nn.Module):
             ]
         )
         batch = torch.cat([hit_batch[hit_keep], particle_batch[particle_keep]])
-        extra = self._context_tokens(context)
-        if extra is not None:
-            tokens, batch = torch.cat([tokens, extra[0]]), torch.cat([batch, extra[1]])
         # Store each sample's tokens back to back; empty samples take no space.
         order = torch.argsort(batch, stable=True)
         lengths = torch.bincount(batch, minlength=batch_size)
@@ -300,15 +293,14 @@ class SetFlow(nn.Module):
         tokens = torch.empty_like(x)
         tokens[order] = x
 
-        num_hits, num_particles = int(hit_keep.sum()), int(particle_keep.sum())
-        stop = num_hits + num_particles
+        num_hits = int(hit_keep.sum())
         # The heads set the precision of the generated vectors: keep them in float32.
         with torch.autocast(device_type=x.device.type, enabled=False):
             hit_out = self._hit_velocity(
                 tokens[:num_hits].float(), hit[hit_keep].float(), hit_time[hit_keep],
-                hit_batch[hit_keep], context, tokens[stop:].float(),
+                hit_batch[hit_keep], context,
             )
-            particle_out = self.particle_head(tokens[num_hits:stop].float())
+            particle_out = self.particle_head(tokens[num_hits:].float())
         hit_velocity = hit_out.new_zeros(hit.shape)
         hit_velocity[hit_keep] = hit_out
         particle_velocity = particle_out.new_zeros(particle.shape)

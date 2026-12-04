@@ -2,18 +2,20 @@
 
 Same data and transformer as ``setflow-v1m1-ttbar-pu0-wedge16-hilbert.py``.
 Every sample also lists the tracker sensors that its wedge can see, as flat
-rectangles (``SensorSurfaces``), and the model predicts clean hits that it
-pulls onto those sensors (``SetFlow-v1m2``). The flow loss is not comparable
-with the ``SetFlow-v1m1`` recipes; compare on the sampled ``val/*`` metrics,
-which here also measure how far generated hits are from the sensors.
+rectangles (``SensorSurfaces``). The model (``SetFlow-v1m2``) pulls the hits
+it predicts onto those sensors (``sensor_pointer``) and tells every hit token
+where its nearest sensors are (``sensor_features``). The hit loss carries the
+pointer's weight cap and its cross-entropy, so the training loss is not
+comparable with the ``SetFlow-v1m1`` recipes; compare on the sampled
+``val/*`` metrics, which here also measure how far generated hits are from
+the sensors.
 
 The sensor file is written once by
 
     python -m pimm.datasets.preprocessing.colliderml_surfaces $COLLIDERML_DATA_DIR
 
-To switch the geometry options off again, for comparisons on the same data
-and metrics: ``model.sensor_pointer=False`` (clean-hit prediction only) and
-``model.hit_prediction=v`` (``SetFlow-v1m1``).
+``model.sensor_pointer=False model.sensor_features=False`` gives
+``SetFlow-v1m1`` on the same data and metrics, for comparisons.
 """
 
 _base_ = ["./setflow-v1m1-ttbar-pu0-wedge16-hilbert.py"]
@@ -30,9 +32,9 @@ geometry_file = None
 
 model = {
     "type": "SetFlow-v1m2",
-    "hit_prediction": "x",
     "sensor_pointer": True,
     "pointer_candidates": 16,
+    "sensor_features": True,
     "metric_scale": hit_scale,
 }
 
