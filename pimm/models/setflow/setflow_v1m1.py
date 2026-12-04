@@ -44,7 +44,7 @@ it, except in the ``mask`` task, which always uses independent noise.
 from __future__ import annotations
 
 import torch
-import torch.nn as nn
+from torch import nn
 from torch.nn.init import trunc_normal_
 
 from pimm.models.builder import MODELS
@@ -88,6 +88,8 @@ class SetFlow(nn.Module):
         order_depth: Bits per coordinate of the curve's grid.
     """
 
+    task_probs: torch.Tensor
+
     def __init__(
         self,
         hit_dim=3,
@@ -118,7 +120,7 @@ class SetFlow(nn.Module):
         self.order_range = float(order_range)
         self.order_depth = int(order_depth)
         if task_probs is None:
-            task_probs = dict(recon=0.3, sim=0.3, mask=0.3, uncond=0.1)
+            task_probs = {"recon": 0.3, "sim": 0.3, "mask": 0.3, "uncond": 0.1}
         unknown = set(task_probs) - set(TASKS)
         if unknown:
             raise ValueError(f"Unknown tasks {sorted(unknown)}; choose from {TASKS}")
@@ -129,9 +131,8 @@ class SetFlow(nn.Module):
         self.hit_loss_weight = float(hit_loss_weight)
         self.particle_loss_weight = float(particle_loss_weight)
 
-        fourier = dict(num_bands=num_bands, min_freq=min_freq, max_freq=max_freq)
-        self.hit_embed = FourierEmbed(hit_dim, embed_dim, **fourier)
-        self.particle_embed = FourierEmbed(particle_dim, embed_dim, **fourier)
+        self.hit_embed = FourierEmbed(hit_dim, embed_dim, num_bands, min_freq, max_freq)
+        self.particle_embed = FourierEmbed(particle_dim, embed_dim, num_bands, min_freq, max_freq)
         self.time_embed = TimeEmbed(embed_dim)
         # Ranks of a set of up to a few thousand hits differ by 1e-3 or less.
         self.rank_embed = (
@@ -151,7 +152,9 @@ class SetFlow(nn.Module):
         self.apply(self._init_weights)
         trunc_normal_(self.set_embed, std=0.02)
         for head in (self.hit_head, self.particle_head):
-            nn.init.zeros_(head[-1].weight)
+            last = head[-1]
+            assert isinstance(last, nn.Linear)
+            nn.init.zeros_(last.weight)
 
     @staticmethod
     def _head(embed_dim, out_dim):
@@ -246,6 +249,7 @@ class SetFlow(nn.Module):
         hit_keep, particle_keep = hit_role != ABSENT, particle_role != ABSENT
         hit_tokens = self.hit_embed(hit[hit_keep])
         if self.rank_embed is not None:
+            assert hit_rank is not None, "an ordered model needs hit_rank"
             hit_tokens = hit_tokens + self.rank_embed(hit_rank[hit_keep][:, None])
         tokens = torch.cat(
             [
@@ -318,9 +322,10 @@ class SetFlow(nn.Module):
             errors[name] = (x - noise, target)
 
         hit_rank = self._hit_rank(hit, hit_batch, hit_role, batch_size)
-        velocity = dict(
-            zip(("hit", "particle"), self._velocity(*inputs, batch_size, hit_rank=hit_rank))
+        hit_velocity, particle_velocity = self._velocity(
+            *inputs, batch_size=batch_size, hit_rank=hit_rank
         )
+        velocity = {"hit": hit_velocity, "particle": particle_velocity}
         output = {}
         for name, batch in (("hit", hit_batch), ("particle", particle_batch)):
             truth, target = errors[name]
@@ -389,6 +394,9 @@ class SetFlow(nn.Module):
                 ahead = [x + (t1 - t0) * v for x, v in zip(state, slope)]
                 slope = [(v + w) / 2 for v, w in zip(slope, velocity(ahead, t1))]
             state = [x + (t1 - t0) * v for x, v in zip(state, slope)]
-        return dict(
-            hit=state[0], particle=state[1], hit_role=hit_role, particle_role=particle_role
-        )
+        return {
+            "hit": state[0],
+            "particle": state[1],
+            "hit_role": hit_role,
+            "particle_role": particle_role,
+        }
