@@ -64,9 +64,17 @@ class SetFlowEvaluator(HookBase):
 
     Runs on rank 0 over the whole validation set with a fixed random seed, so
     successive evaluations see the same tasks, masks, times and noise. Each
-    batch is scored once under every task. On the first ``sample_batches``
-    batches the model also generates sets, which are compared to the truth in
-    physical units:
+    batch is scored once under every task:
+
+    - ``val/loss_<task>``: flow loss of the task (``recon`` is the loss of the
+      particles, the other three are losses of hits); ``val/loss`` is their mean.
+    - ``val/loss_recon_<group>``: the ``recon`` loss of the particle columns
+      of each group in ``particle_groups`` alone.
+    - ``val/loss_species``: the model's ``species_loss`` under ``recon``
+      (``SetFlow-v1m3``).
+
+    On the first ``sample_batches`` batches the model also generates sets,
+    which are compared to the truth in physical units:
 
     - ``val/sim_chamfer``, ``val/uncond_chamfer``: Chamfer distance between
       generated and true hits of a sample (hits given particles, and
@@ -78,6 +86,7 @@ class SetFlowEvaluator(HookBase):
     - ``val/recon_mae_<name>``, ``val/recon_med_<name>``: mean and median
       absolute error of the first ``len(particle_names)`` particle columns,
       after matching generated to true particles one to one.
+      ``val/recon_mae_<group>`` is the mean over the columns of a group.
     - ``val/recon_pid_acc``, ``val/recon_pid_macro_recall``,
       ``val/recon_pid_auc_<name>``: for a model whose ``sample`` returns
       species logits (``particle_species``, see ``SetFlow-v1m3``) and a batch
@@ -124,7 +133,9 @@ class SetFlowEvaluator(HookBase):
       Chamfer and track distances after moving every generated hit onto its
       nearest sensor.
 
-    Publishes the negative mean task loss as the checkpoint-selection metric.
+    Every metric is written to the log; ``log_keys`` chooses the ones that
+    also go to the writer (TensorBoard, Weights & Biases). Publishes the
+    negative mean task loss as the checkpoint-selection metric.
 
     Args:
         every_n_steps: Evaluate every this many steps; ``0`` evaluates per epoch.
@@ -141,6 +152,10 @@ class SetFlowEvaluator(HookBase):
         match_columns: Number of leading particle columns that generated and
             true particles are matched on; ``None`` uses all reported ones.
         pid_names: Names of the species classes, in the order of their labels.
+        particle_groups: ``{name: (start, stop)}`` ranges of particle columns
+            that get a loss and an error of their own, e.g. the vertex.
+        log_keys: Metrics to send to the writer, named without ``val/``;
+            ``None`` sends all.
         surface_tolerance: Distance, in the units of ``hit_scale``, below which
             a generated hit counts as lying on a sensor.
         seed: Seed of the evaluation noise.
@@ -163,12 +178,16 @@ class SetFlowEvaluator(HookBase):
         sample_events=None,
         match_columns=None,
         pid_names=(),
+        particle_groups=None,
+        log_keys=None,
     ):
         self.every_n_steps = every_n_steps
         self.max_batches = max_batches
         self.sample_batches = sample_batches
         self.sample_events = sample_events
         self.pid_names = tuple(pid_names)
+        self.particle_groups = dict(particle_groups or {})
+        self.log_keys = None if log_keys is None else frozenset(log_keys)
         self.match_columns = (
             len(particle_names) if match_columns is None else int(match_columns)
         )
@@ -358,6 +377,20 @@ class SetFlowEvaluator(HookBase):
                     (true_particles[other][rows], true_particles[index][cols])
                 )
 
+    def _losses(self, task, out):
+        """Validation losses of one batch under ``task``, from the model's output."""
+        if f"loss_{task}" not in out:  # no targets in this batch
+            return {}
+        losses = {f"loss_{task}": out[f"loss_{task}"].item()}
+        if task == "recon":
+            if "species_loss" in out:
+                losses["loss_species"] = out["species_loss"].item()
+            if "particle_column_loss" in out:
+                columns = out["particle_column_loss"]
+                for name, (start, stop) in self.particle_groups.items():
+                    losses[f"loss_recon_{name}"] = columns[start:stop].mean().item()
+        return losses
+
     def _particle_metrics(self, prefix, pairs):
         """Errors of matched ``(predicted, true)`` particles, as ``<prefix>_*`` metrics."""
         predicted = torch.cat([pair[0] for pair in pairs]).float().cpu()
@@ -369,6 +402,8 @@ class SetFlowEvaluator(HookBase):
         for index, name in enumerate(self.particle_names):
             metrics[f"{prefix}_mae_{name}"] = error[:, index].mean().item()
             metrics[f"{prefix}_med_{name}"] = error[:, index].median().item()
+        for name, (start, stop) in self.particle_groups.items():
+            metrics[f"{prefix}_mae_{name}"] = error[:, start:stop].mean().item()
         return metrics
 
     def _species_metrics(self, prefix, pairs):
@@ -448,14 +483,10 @@ class SetFlowEvaluator(HookBase):
             seen += len(batch["offset"])
             with amp:
                 for task in TASKS:
-                    loss = model(batch, task=task, generator=generator).get(
-                        f"loss_{task}"
-                    )
-                    if loss is not None:
-                        sums[f"loss_{task}"] = (
-                            sums.get(f"loss_{task}", 0.0) + loss.item()
-                        )
-                        counts[f"loss_{task}"] = counts.get(f"loss_{task}", 0) + 1
+                    out = model(batch, task=task, generator=generator)
+                    for key, value in self._losses(task, out).items():
+                        sums[key] = sums.get(key, 0.0) + value
+                        counts[key] = counts.get(key, 0) + 1
             if sample:
                 self._sample_metrics(
                     model, batch, generator, amp, sums, counts, pairs, features
@@ -490,8 +521,14 @@ class SetFlowEvaluator(HookBase):
         step = get_writer_step(trainer)
         for key in sorted(metrics):
             trainer.logger.info(f"val/{key}: {metrics[key]:.4f}")
-            if trainer.writer is not None:
+            if trainer.writer is not None and (
+                self.log_keys is None or key in self.log_keys
+            ):
                 trainer.writer.add_scalar(f"val/{key}", metrics[key], step)
+        if self.log_keys is not None and not self.log_keys <= set(metrics):
+            trainer.logger.warning(
+                f"SetFlow validation: no value for {sorted(self.log_keys - set(metrics))}"
+            )
         trainer.logger.info(
             "<<<<<<<<<<<<<<<<< End SetFlow Validation <<<<<<<<<<<<<<<<<"
         )

@@ -14,7 +14,9 @@ The hit and particle sets, the transformer and the sensor inputs are those of
 - Scale and tracking: 100k steps at batch 1024 on four GPUs (an epoch is 1000
   steps), logged to Weights & Biases. Validation every 5000 steps adds the
   errors of all six track parameters, the species metrics and the feature
-  distances of the generated hit sets (see ``SetFlowEvaluator``).
+  distances of the generated hit sets (see ``SetFlowEvaluator``). All of
+  them are written to ``train.log``; the 19 named in ``val_log_keys`` and
+  ``probe_log_keys`` also go to Weights & Biases.
 
 The normalisation is the one measured on ``ttbar``; in the other samples the
 standardised columns have means within 0.3 and widths within 0.8 to 1.3.
@@ -66,6 +68,33 @@ epoch = 100  # x 1000 steps
 eval_every = 5000  # steps between validations and checkpoints
 optimizer = {"type": "AdamW", "lr": 1.0e-3, "weight_decay": 0.05}
 scheduler = {"max_lr": 1.0e-3}
+
+# Validation metrics sent to Weights & Biases (the log gets all of them).
+val_log_keys = (
+    # Losses: mean of the four tasks, each task, the vertex columns of the
+    # particle loss, the species cross-entropy.
+    "loss",
+    "loss_recon",
+    "loss_recon_vertex",
+    "loss_sim",
+    "loss_mask",
+    "loss_uncond",
+    "loss_species",
+    # Species of the true particles (model.classify).
+    "pid_acc",
+    "pid_macro_recall",
+    # Particles generated from the hits against the matched true ones.
+    "recon_mae_qopt",
+    "recon_mae_eta",
+    "recon_mae_phi",
+    "recon_mae_vertex",
+    # Generated hit sets: Frechet distance of their summary features to those
+    # of true sets, and the fraction of generated hits on a sensor.
+    "sim_fd",
+    "uncond_fd",
+    "sim_on_surface",
+)
+probe_log_keys = ("ari", "thing_f1", "rq_track")  # rq_track: F1 of track finding
 
 transform = [
     {"type": "PhiWedgeCrop", "width": wedge_width, "min_layers": 3, "min_pt": 0.5},
@@ -141,8 +170,14 @@ hooks = [
         "particle_names": ("qopt", "eta", "phi", "vx", "vy", "vz"),
         "match_columns": 3,
         "pid_names": pid_names,
+        "particle_groups": {"vertex": (3, 6)},
+        "log_keys": val_log_keys,
     },
-    {"type": "PanopticProbeEvaluator", "every_n_steps": eval_every},
+    {
+        "type": "PanopticProbeEvaluator",
+        "every_n_steps": eval_every,
+        "log_keys": probe_log_keys,
+    },
     {
         "type": "CheckpointSaver",
         "save_freq": eval_every,

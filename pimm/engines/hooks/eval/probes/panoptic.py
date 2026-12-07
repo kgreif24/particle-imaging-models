@@ -182,6 +182,8 @@ class PanopticProbeEvaluator(HookBase):
         min_hits: Predicted tracks with fewer hits go to the stuff.
         iou_threshold: Matching IoU of the panoptic quality.
         prefix: Writer prefix of the scalars.
+        log_keys: Scalars to send to the writer; ``None`` sends all. The log
+            gets every scalar.
         set_current_metric: Publish ``headline`` as the checkpoint-selection metric.
         seed: Seed of the probe initialisation, data order and held-out split.
     """
@@ -206,6 +208,7 @@ class PanopticProbeEvaluator(HookBase):
         prefix: str = "val/panoptic_probe",
         set_current_metric: bool = False,
         seed: int = 0,
+        log_keys: Sequence[str] | None = None,
     ) -> None:
         self.every_n_steps = int(every_n_steps)
         self.max_train_samples = int(max_train_samples)
@@ -223,6 +226,7 @@ class PanopticProbeEvaluator(HookBase):
         self.prefix = prefix
         self.set_current_metric = bool(set_current_metric)
         self.seed = int(seed)
+        self.log_keys = None if log_keys is None else frozenset(log_keys)
 
     def _enabled(self) -> bool:
         return bool(self.trainer.cfg.evaluate) and self.trainer.val_loader is not None
@@ -424,7 +428,9 @@ class PanopticProbeEvaluator(HookBase):
         step = get_writer_step(trainer)
         for key in sorted(metrics):
             trainer.logger.info(f"{self.prefix}/{key}: {metrics[key]:.4f}")
-            if trainer.writer is not None:
+            if trainer.writer is not None and (
+                self.log_keys is None or key in self.log_keys
+            ):
                 trainer.writer.add_scalar(f"{self.prefix}/{key}", metrics[key], step)
         trainer.logger.info("<<<<<<<<<<<<<<<<< End Panoptic Probe <<<<<<<<<<<<<<<<<")
         if self.set_current_metric:

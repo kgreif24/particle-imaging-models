@@ -394,6 +394,24 @@ def test_evaluator_scores_every_task_and_sampled_sets(data_root):
     assert trainer.comm_info["current_metric_value"] == -scalars["val/loss"]
     assert model.training  # the hook leaves the model as it found it
 
+    # ``log_keys`` chooses what goes to the writer; groups of particle columns
+    # get a loss and an error of their own.
+    everything = dict(scalars)
+    scalars.clear()
+    keys = ("loss", "loss_recon_angles", "recon_mae_angles", "sim_fd")
+    hook = SetFlowEvaluator(
+        sample_batches=1, num_steps=2, hit_scale=(2.0, 2.0, 2.0),
+        particle_groups={"angles": (1, 3)}, log_keys=keys,
+    )  # fmt: skip
+    hook.trainer = cast(Any, trainer)
+    hook.eval()
+    assert set(scalars) == {f"val/{key}" for key in keys}
+    assert scalars["val/loss"] == pytest.approx(everything["val/loss"])
+    assert scalars["val/sim_fd"] == pytest.approx(everything["val/sim_fd"])
+    assert scalars["val/recon_mae_angles"] == pytest.approx(
+        0.5 * (everything["val/recon_mae_eta"] + everything["val/recon_mae_phi"])
+    )
+
     # The reference compares the true hits of neighbouring samples, in physical units.
     batch = next(iter(loader))
     hits = torch.tensor_split(batch["feat"] * 2.0, batch["offset"][:-1])
@@ -401,7 +419,7 @@ def test_evaluator_scores_every_task_and_sampled_sets(data_root):
     for index in range(len(hits)):
         d = torch.cdist(hits[(index + 1) % len(hits)].double(), hits[index].double())
         distances.append(0.5 * (d.min(dim=0).values.mean() + d.min(dim=1).values.mean()))
-    assert scalars["val/ref_chamfer"] == pytest.approx(float(torch.stack(distances).mean()), rel=1e-4)
+    assert everything["val/ref_chamfer"] == pytest.approx(float(torch.stack(distances).mean()), rel=1e-4)
 
 
 def test_evaluator_reports_errors_of_matched_particles_in_physical_units():
@@ -421,6 +439,22 @@ def test_evaluator_reports_errors_of_matched_particles_in_physical_units():
     assert metrics["recon_mae_qopt"] == pytest.approx(2.0)
     assert metrics["recon_med_qopt"] == pytest.approx(2.0)
     assert metrics["recon_mae_eta"] == 0
+
+
+def test_particle_loss_by_column_averages_to_the_particle_loss():
+    model = _toy_model().eval()
+    batch = _toy_batch()
+    output = model(batch, task="recon", generator=torch.Generator().manual_seed(0))
+    columns = output["particle_column_loss"]
+    assert columns.shape == (batch["particle"].shape[1],)
+    torch.testing.assert_close(columns.mean(), output["loss_recon"])
+    assert "particle_column_loss" not in model.train()(batch, task="recon")
+
+    hook = SetFlowEvaluator(particle_groups={"vertex": (1, 3)})
+    losses = hook._losses("recon", output)
+    assert losses["loss_recon"] == pytest.approx(output["loss_recon"].item())
+    assert losses["loss_recon_vertex"] == pytest.approx(columns[1:3].mean().item())
+    assert hook._losses("sim", output) == {}  # no hit was a target
 
 
 @pytest.mark.parametrize("hit_order", [None, "hilbert"])
@@ -480,3 +514,8 @@ def test_panoptic_probe_runs_on_setflow_features(data_root):
     assert "val/panoptic_probe/headline" in scalars
     assert all(np.isfinite(value) for value in scalars.values())
     assert model.training
+
+    scalars.clear()
+    hook.log_keys = frozenset(("ari", "thing_f1"))
+    hook.eval()
+    assert set(scalars) == {"val/panoptic_probe/ari", "val/panoptic_probe/thing_f1"}

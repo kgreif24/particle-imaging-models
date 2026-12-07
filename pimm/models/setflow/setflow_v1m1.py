@@ -405,9 +405,15 @@ class SetFlow(nn.Module):
         output = {}
         for name, batch in (("hit", hit_batch), ("particle", particle_batch)):
             truth, target, t = errors[name]
-            error = (velocity[name] - truth).pow(2).mean(dim=1) * target
+            squared = (velocity[name] - truth).pow(2)
+            error = squared.mean(dim=1) * target
             error = error * self._loss_weight(name, t)
             losses[name] = error.sum() / target.sum().clamp(min=1)
+            if name == "particle" and not self.training:
+                # The particle loss column by column, for evaluators (the
+                # training loop logs every output as a scalar).
+                weight = (target * self._loss_weight(name, t))[:, None]
+                output["particle_column_loss"] = (squared * weight).sum(dim=0) / target.sum().clamp(min=1)
             # Per-task loss, only for tasks with targets in this batch.
             for index, task_name in enumerate(TASKS):
                 chosen = target & (tasks[batch] == index)
