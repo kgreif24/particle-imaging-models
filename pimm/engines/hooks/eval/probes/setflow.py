@@ -1,14 +1,17 @@
 """Validation hook for SetFlow multi-task flow matching."""
 
+import math
 from typing import Any
 
+import numpy as np
 import torch
 from scipy.optimize import linear_sum_assignment
 
 from pimm.distributed import move_batch_to_device, unwrap_model
 from pimm.engines.hooks.builder import HOOKS
 from pimm.engines.hooks.default import HookBase, get_writer_step, unsharded_val_loader
-from pimm.engines.hooks.eval.probes.events import rank_zero_evaluation
+from pimm.engines.hooks.eval.probes.events import auc, rank_zero_evaluation
+from pimm.engines.metrics.hit_sets import hit_set_features, sample_distances
 from pimm.models.setflow.geometry import (
     nearest_sensors,
     project_to_sensor,
@@ -41,10 +44,18 @@ def _shared_fraction(a, b):
     return shared.sum().item() / len(a)
 
 
-def _matched_abs_error(a, b, scale):
-    """Sum over optimally matched rows of ``|a - b| * scale``, and the match count."""
-    rows, cols = linear_sum_assignment(torch.cdist(a, b).cpu().numpy())
-    return ((a[rows] - b[cols]).abs() * scale).sum(dim=0), len(rows)
+def _match(a, b, columns):
+    """One-to-one match of the rows of ``a`` and ``b`` on their first ``columns`` columns.
+
+    Returns the matched row numbers of ``a`` and of ``b``.
+    """
+    cost = torch.cdist(a[:, :columns], b[:, :columns])
+    return linear_sum_assignment(cost.cpu().numpy())
+
+
+def _features(hit_sets):
+    """Summary features of the hit sets that have at least two hits."""
+    return [hit_set_features(hits) for hits in hit_sets if len(hits) >= 2]
 
 
 @HOOKS.register_module()
@@ -64,12 +75,31 @@ class SetFlowEvaluator(HookBase):
       true hit of a context particle (``instance_particle >= 0``) to the
       nearest generated hit. Only the ``sim`` task is told about these
       particles, so it should beat the unconditional value.
-    - ``val/recon_mae_<name>``: mean absolute error of the first
-      ``len(particle_names)`` particle columns, after matching generated to
-      true particles one to one.
-    - ``val/ref_chamfer``, ``val/ref_track_dist``, ``val/ref_mae_<name>``: the
-      same metrics between the truth of one sample and the truth of another. A generator that ignores
-      its context scores about this; conditioning should do better.
+    - ``val/recon_mae_<name>``, ``val/recon_med_<name>``: mean and median
+      absolute error of the first ``len(particle_names)`` particle columns,
+      after matching generated to true particles one to one.
+    - ``val/recon_pid_acc``, ``val/recon_pid_macro_recall``,
+      ``val/recon_pid_auc_<name>``: for a model whose ``sample`` returns
+      species logits (``particle_species``, see ``SetFlow-v1m3``) and a batch
+      with the labels (``ParticleSpecies``), the species the model assigns to
+      the generated particles against that of the true particles matched to
+      them. Accuracy, recall averaged over the species present, and for every
+      species in ``pid_names`` the ROC AUC of its probability against the
+      rest (0.5 is no separation). ``val/ref_pid_acc`` is the share of the
+      most common species: the accuracy of always answering it.
+    - ``val/ref_chamfer``, ``val/ref_track_dist``, ``val/ref_mae_<name>``, ...:
+      the same metrics between the truth of one sample and the truth of
+      another. A generator that ignores its context scores about this;
+      conditioning should do better.
+    - ``val/sim_fd``, ``val/sim_kd``, ``val/uncond_fd``, ``val/uncond_kd``:
+      Fréchet and kernel distance between the summary features
+      (``pimm/engines/metrics/hit_sets.py``) of the generated hit sets and
+      those of the true hit sets of the validation samples that no set was
+      generated for. ``val/ref_fd`` and ``val/ref_kd`` compare the true hit
+      sets of the generated-for samples with the same reference: the value of
+      a perfect generator at this sample size. ``val/features/<task>_w1_<feature>``
+      is the distance of each feature alone, in standard deviations. These
+      need validation batches beyond the sampled ones.
 
     When the batch lists the detector's sensors (``sensor``, ``sensor_offset``
     and ``hit_sensor``, see ``SensorSurfaces``), the generated hits are also
@@ -94,11 +124,17 @@ class SetFlowEvaluator(HookBase):
         every_n_steps: Evaluate every this many steps; ``0`` evaluates per epoch.
         max_batches: Cap on validation batches; ``None`` uses all.
         sample_batches: Number of batches to generate sets for.
+        sample_events: Generate sets for the batches that start within the
+            first this many samples instead, which does not depend on the
+            validation batch size (and so on the number of GPUs).
         num_steps, sampler: Passed to ``SetFlow.sample``.
         hit_scale: Per-column scale that maps normalised hits back to
             physical units (the ``scale`` of the ``Standardize`` transform).
         particle_scale: Likewise for particles.
         particle_names: Names of the leading particle columns to report.
+        match_columns: Number of leading particle columns that generated and
+            true particles are matched on; ``None`` uses all reported ones.
+        pid_names: Names of the species classes, in the order of their labels.
         surface_tolerance: Distance, in the units of ``hit_scale``, below which
             a generated hit counts as lying on a sensor.
         seed: Seed of the evaluation noise.
@@ -118,10 +154,18 @@ class SetFlowEvaluator(HookBase):
         particle_names=("qopt", "eta", "phi"),
         surface_tolerance=1.0,
         seed=0,
+        sample_events=None,
+        match_columns=None,
+        pid_names=(),
     ):
         self.every_n_steps = every_n_steps
         self.max_batches = max_batches
         self.sample_batches = sample_batches
+        self.sample_events = sample_events
+        self.pid_names = tuple(pid_names)
+        self.match_columns = (
+            len(particle_names) if match_columns is None else int(match_columns)
+        )
         self.num_steps = num_steps
         self.sampler = sampler
         self.hit_scale = tuple(hit_scale)
@@ -158,16 +202,18 @@ class SetFlowEvaluator(HookBase):
         )
         return index[:, 0], distance[:, 0]
 
-    def _sample_metrics(self, model, batch, generator, amp, sums, counts):
+    def _sample_metrics(
+        self, model, batch, generator, amp, sums, counts, pairs, features
+    ):
         """Accumulate metrics of generated sets for one batch into ``sums``/``counts``.
 
-        Only the sampling runs under ``amp``: distances in millimetres need
-        full float32 precision.
+        Matched (generated, true) particles are appended to ``pairs`` and the
+        summary features of the generated hit sets to ``features``. Only the
+        sampling runs under ``amp``: distances in millimetres need full
+        float32 precision.
         """
         device = batch["feat"].device
         hit_scale = torch.tensor(self.hit_scale, device=device)
-        particle_scale = torch.tensor(self.particle_scale, device=device)
-        columns = len(self.particle_names)
 
         def split(x, offset):
             if x.is_floating_point():
@@ -179,7 +225,7 @@ class SetFlowEvaluator(HookBase):
             counts[key] = counts.get(key, 0) + count
 
         true_hits = split(batch["feat"] * hit_scale, batch["offset"])
-        true_particles = split(batch["particle"][:, :columns], batch["particle_offset"])
+        true_particles = split(batch["particle"], batch["particle_offset"])
         sample_kwargs = {
             "num_steps": self.num_steps,
             "sampler": self.sampler,
@@ -214,6 +260,7 @@ class SetFlowEvaluator(HookBase):
             with amp:
                 generated = model.sample(batch, task, **sample_kwargs)["hit"]
             fake_hits = split(generated * hit_scale, batch["offset"])
+            features.setdefault(task, []).extend(_features(fake_hits))
             for true, track, fake in zip(true_hits, track_hits, fake_hits):
                 if len(true) > 0:
                     add(f"{task}_chamfer", _chamfer(fake, true).item())
@@ -253,14 +300,23 @@ class SetFlowEvaluator(HookBase):
                     )
 
         with amp:
-            generated = model.sample(batch, "recon", **sample_kwargs)["particle"][
-                :, :columns
-            ]
-        for true, fake in zip(
-            true_particles, split(generated, batch["particle_offset"])
-        ):
-            if len(true) > 0:
-                add("recon_mae", *_matched_abs_error(fake, true, particle_scale))
+            out = model.sample(batch, "recon", **sample_kwargs)
+        fake_particles = split(out["particle"], batch["particle_offset"])
+        species = None
+        if "particle_species" in out and "particle_species" in batch:
+            species = (
+                split(out["particle_species"], batch["particle_offset"]),
+                split(batch["particle_species"], batch["particle_offset"]),
+            )
+        for index, (true, fake) in enumerate(zip(true_particles, fake_particles)):
+            if len(true) == 0:
+                continue
+            rows, cols = _match(fake, true, self.match_columns)
+            pairs.setdefault("recon", []).append((fake[rows], true[cols]))
+            if species is not None:
+                pairs.setdefault("species", []).append(
+                    (species[0][index][rows], species[1][index][cols])
+                )
 
         # Reference: the truth of the next sample in the batch stands in for a prediction.
         for index in range(len(true_hits)):
@@ -285,12 +341,68 @@ class SetFlowEvaluator(HookBase):
                 ]
                 add("ref_layer_match", _shared_fraction(*layers))
             if len(true_particles[index]) > 0 and len(true_particles[other]) > 0:
-                add(
-                    "ref_mae",
-                    *_matched_abs_error(
-                        true_particles[other], true_particles[index], particle_scale
-                    ),
+                rows, cols = _match(
+                    true_particles[other], true_particles[index], self.match_columns
                 )
+                pairs.setdefault("ref", []).append(
+                    (true_particles[other][rows], true_particles[index][cols])
+                )
+
+    def _particle_metrics(self, prefix, pairs):
+        """Errors of matched ``(predicted, true)`` particles, as ``<prefix>_*`` metrics."""
+        predicted = torch.cat([pair[0] for pair in pairs]).float().cpu()
+        true = torch.cat([pair[1] for pair in pairs]).float().cpu()
+        columns = len(self.particle_names)
+        scale = torch.tensor(self.particle_scale)
+        error = (predicted[:, :columns] - true[:, :columns]).abs() * scale
+        metrics = {}
+        for index, name in enumerate(self.particle_names):
+            metrics[f"{prefix}_mae_{name}"] = error[:, index].mean().item()
+            metrics[f"{prefix}_med_{name}"] = error[:, index].median().item()
+        return metrics
+
+    def _species_metrics(self, pairs):
+        """Species metrics from ``(logits, true species)`` of matched particles."""
+        logits = torch.cat([pair[0] for pair in pairs]).float().cpu()
+        label = torch.cat([pair[1] for pair in pairs]).reshape(-1).cpu().numpy()
+        probability = logits.softmax(dim=1).numpy()
+        right = probability.argmax(axis=1) == label
+        metrics = {
+            "recon_pid_acc": float(right.mean()),
+            "recon_pid_macro_recall": float(
+                np.mean([right[label == index].mean() for index in np.unique(label)])
+            ),
+            "ref_pid_acc": float(np.bincount(label).max() / len(label)),
+        }
+        for index, name in enumerate(self.pid_names):
+            metrics[f"recon_pid_auc_{name}"] = auc(
+                probability[:, index], label == index
+            )
+        return metrics
+
+    def _generation_metrics(self, features):
+        """Distances between the summary features of generated and true hit sets."""
+        if not any(task in features for task in ("sim", "uncond")):
+            return {}
+        if len(features.get("held_out", [])) < 2:
+            self.trainer.logger.info(
+                "SetFlow validation: no batches beyond the sampled ones, "
+                "skipping the feature distances of the generated hit sets."
+            )
+            return {}
+
+        def rows(key):
+            return torch.stack(features[key]).cpu().numpy()
+
+        reference = rows("held_out")
+        metrics = {}
+        for key in ("sim", "uncond", "ref"):
+            if len(features.get(key, [])) < 2:
+                continue
+            for name, value in sample_distances(rows(key), reference).items():
+                group = "features/" if name.startswith("w1_") else ""
+                metrics[f"{group}{key}_{name}"] = value
+        return metrics
 
     @torch.no_grad()
     @sl.log_trace_span("evaluation.setflow")
@@ -314,11 +426,18 @@ class SetFlowEvaluator(HookBase):
             ),
         )
 
-        sums, counts = {}, {}
+        sums, counts, pairs, features = {}, {}, {}, {}
+        hit_scale = torch.tensor(self.hit_scale, device=device)
+        seen = 0
         for index, batch in enumerate(unsharded_val_loader(trainer)):
             if self.max_batches is not None and index >= self.max_batches:
                 break
             batch = move_batch_to_device(batch, device)
+            if self.sample_events is None:
+                sample = index < self.sample_batches
+            else:
+                sample = seen < self.sample_events
+            seen += len(batch["offset"])
             with amp:
                 for task in TASKS:
                     loss = model(batch, task=task, generator=generator).get(
@@ -329,18 +448,27 @@ class SetFlowEvaluator(HookBase):
                             sums.get(f"loss_{task}", 0.0) + loss.item()
                         )
                         counts[f"loss_{task}"] = counts.get(f"loss_{task}", 0) + 1
-            if index < self.sample_batches:
-                self._sample_metrics(model, batch, generator, amp, sums, counts)
+            if sample:
+                self._sample_metrics(
+                    model, batch, generator, amp, sums, counts, pairs, features
+                )
+            # True hit sets; those no set was generated for are the reference
+            # of the feature distances.
+            true_hits = torch.tensor_split(
+                batch["feat"].float() * hit_scale, batch["offset"][:-1].cpu()
+            )
+            features.setdefault("ref" if sample else "held_out", []).extend(
+                _features(true_hits)
+            )
 
-        metrics = {}
-        for key, total in sums.items():
-            if torch.is_tensor(total):  # per-column absolute errors
-                for name, value in zip(
-                    self.particle_names, (total / counts[key]).tolist()
-                ):
-                    metrics[f"{key}_{name}"] = value
-            else:
-                metrics[key] = total / counts[key]
+        metrics = {key: total / counts[key] for key, total in sums.items()}
+        for prefix in ("recon", "ref"):
+            if prefix in pairs:
+                metrics.update(self._particle_metrics(prefix, pairs[prefix]))
+        if "species" in pairs:
+            metrics.update(self._species_metrics(pairs["species"]))
+        metrics.update(self._generation_metrics(features))
+        metrics = {key: value for key, value in metrics.items() if math.isfinite(value)}
         task_losses = [
             metrics[f"loss_{task}"] for task in TASKS if f"loss_{task}" in metrics
         ]

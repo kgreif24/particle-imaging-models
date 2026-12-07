@@ -8,7 +8,14 @@ from scipy.spatial.distance import cdist
 
 from .common import TRANSFORMS, index_operator
 
-__all__ = ["PairedNoise", "ParticleTrackParams", "PhiWedgeCrop", "SensorSurfaces", "Standardize"]
+__all__ = [
+    "PairedNoise",
+    "ParticleSpecies",
+    "ParticleTrackParams",
+    "PhiWedgeCrop",
+    "SensorSurfaces",
+    "Standardize",
+]
 
 _PARTICLE_KEYS = (
     "particle_momentum",
@@ -121,6 +128,29 @@ class ParticleTrackParams:
         )
         vertex = np.arcsinh(data_dict["particle_vertex"] / self.vertex_scale)
         data_dict["particle"] = np.concatenate([kinematics, vertex], axis=1).astype(np.float32)
+        return data_dict
+
+
+@TRANSFORMS.register_module()
+class ParticleSpecies:
+    """Add the species of every particle as the class label ``particle_species``.
+
+    ``particle_species`` is ``(M,)`` int64: the position of ``|pdg|`` in
+    ``pdg_codes`` (antiparticles share the class; the sign of the charge is in
+    ``q / pT``), or ``len(pdg_codes)`` for every other species.
+
+    Args:
+        pdg_codes: Absolute PDG codes of the named species.
+    """
+
+    def __init__(self, pdg_codes=(11, 13, 211, 321, 2212)):
+        self.pdg_codes = np.asarray(pdg_codes, dtype=np.int64)
+
+    def __call__(self, data_dict):
+        match = np.abs(data_dict["particle_pdg"])[:, None] == self.pdg_codes
+        data_dict["particle_species"] = np.where(
+            match.any(axis=1), match.argmax(axis=1), len(self.pdg_codes)
+        ).astype(np.int64)
         return data_dict
 
 

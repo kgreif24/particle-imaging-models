@@ -35,6 +35,7 @@ import random
 from collections import OrderedDict
 
 import numpy as np
+import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 from torch.utils.data import Dataset, IterableDataset
@@ -103,14 +104,24 @@ def _list_column(table, name):
 
 
 class TrackerShard:
-    """One decoded shard: flat hit and particle arrays plus per-event offsets."""
+    """One decoded shard: flat hit and particle arrays plus per-event offsets.
 
-    def __init__(self, config, shard, hits_path, particles_path):
+    With ``max_events`` only the first that many events are kept in memory.
+    """
+
+    def __init__(self, config, shard, hits_path, particles_path, max_events=None):
 
         self.config = config
         self.shard = shard
         hits = pq.read_table(hits_path, columns=["event_id", *_HIT_COLUMNS])
         particles = pq.read_table(particles_path, columns=["event_id", *_PARTICLE_COLUMNS])
+        if max_events is not None and max_events < hits.num_rows:
+            # take and filter copy the kept rows, so the rest of the shard is freed.
+            hits = hits.take(np.arange(max_events))
+            kept = np.isin(
+                particles.column("event_id").to_numpy(), hits.column("event_id").to_numpy()
+            )
+            particles = particles.filter(pa.array(kept))
 
         self.event_ids = hits.column("event_id").to_numpy()
         self.hits = {}
@@ -191,10 +202,18 @@ class ColliderMLTrackerDataset(Dataset):
         shards: ``(start, stop)`` range of shard numbers, per config.
         transform: Transform configs.
         max_events: Cap on the number of events, counted in shard order.
+        max_events_per_shard: Use only the first that many events of every shard.
+        interleave: Take the events round-robin over the shards (event ``i`` of
+            the set is event ``i // num_shards`` of shard ``i % num_shards``)
+            instead of shard after shard, so that any contiguous part of the
+            set mixes all ``configs`` equally. Every shard then contributes as
+            many events as the smallest one, and all shards stay in memory:
+            combine it with ``max_events_per_shard``.
         samples_per_event: Samples drawn from each event; they differ only
             through the transforms' randomness.
         min_points: Redraw a sample (up to ``max_tries`` times) while it has
-            fewer points than this after the transforms.
+            fewer points than this after the transforms. An event that stays
+            below it (a nearly empty event) is replaced by the next event.
     """
 
     def __init__(
@@ -211,6 +230,8 @@ class ColliderMLTrackerDataset(Dataset):
         deterministic=True,
         seed=0,
         cache_shards=2,
+        max_events_per_shard=None,
+        interleave=False,
     ):
         super().__init__()
         self.shards = resolve_shards(data_root, configs, shards)
@@ -221,10 +242,16 @@ class ColliderMLTrackerDataset(Dataset):
         self.max_tries = int(max_tries)
         self.deterministic = bool(deterministic)
         self.seed = int(seed)
-        self.cache_shards = int(cache_shards)
+        self.max_events_per_shard = max_events_per_shard
+        self.interleave = bool(interleave)
+        self.cache_shards = len(self.shards) if self.interleave else int(cache_shards)
         self._cache = OrderedDict()
 
         counts = np.array([_shard_rows(s[2]) for s in self.shards], dtype=np.int64)
+        if max_events_per_shard is not None:
+            counts = np.minimum(counts, int(max_events_per_shard))
+        if self.interleave:
+            counts[:] = counts.min()
         self._starts = np.concatenate([[0], np.cumsum(counts)])
         self.num_events = int(self._starts[-1])
         if max_events is not None:
@@ -238,25 +265,38 @@ class ColliderMLTrackerDataset(Dataset):
         if index not in self._cache:
             if len(self._cache) >= self.cache_shards:
                 self._cache.popitem(last=False)
-            self._cache[index] = TrackerShard(*self.shards[index])
+            self._cache[index] = TrackerShard(
+                *self.shards[index], max_events=self.max_events_per_shard
+            )
         self._cache.move_to_end(index)
         return self._cache[index]
 
     def get_data(self, idx):
         event = idx // self.samples_per_event
+        if self.interleave:
+            return self._shard(event % len(self.shards)).event(event // len(self.shards))
         shard = int(np.searchsorted(self._starts, event, side="right")) - 1
         return self._shard(shard).event(event - int(self._starts[shard]))
 
+    def _sample(self, idx):
+        """Transformed sample ``idx``, moving on to later events while it is too small."""
+        sample = {}
+        for step in range(len(self)):
+            data = self.get_data((idx + step * self.samples_per_event) % len(self))
+            sample = _transform_with_retries(self.transform, data, self.min_points, self.max_tries)
+            if sample["coord"].shape[0] >= self.min_points:
+                break
+        return sample
+
     def __getitem__(self, idx):
-        data = self.get_data(idx)
         if not self.deterministic:
-            return _transform_with_retries(self.transform, data, self.min_points, self.max_tries)
+            return self._sample(idx)
         # Seed the global generators the transforms draw from, then restore them.
         np_state, py_state = np.random.get_state(), random.getstate()
         try:
             np.random.seed([self.seed, idx])
             random.seed(self.seed * 1_000_003 + idx)
-            return _transform_with_retries(self.transform, data, self.min_points, self.max_tries)
+            return self._sample(idx)
         finally:
             np.random.set_state(np_state)
             random.setstate(py_state)
@@ -292,6 +332,10 @@ class ColliderMLTrackerIterableDataset(IterableDataset):
         samples_per_epoch: Nominal epoch length. ``None`` uses the number of
             events (taken from each sample's first shard) times
             ``samples_per_event``.
+        max_events_per_shard: Use at most that many events of a shard each
+            time it is read, a new random choice every time (the first ones
+            without ``shuffle``). Samples whose shards hold more events than
+            the others' (``pileup_only``) would otherwise dominate the stream.
 
     See :class:`ColliderMLTrackerDataset` for the remaining arguments.
     """
@@ -309,6 +353,7 @@ class ColliderMLTrackerIterableDataset(IterableDataset):
         shuffle_buffer_size=1024,
         samples_per_epoch=None,
         seed=0,
+        max_events_per_shard=None,
     ):
         super().__init__()
         self.shards = resolve_shards(data_root, configs, shards)
@@ -319,6 +364,7 @@ class ColliderMLTrackerIterableDataset(IterableDataset):
         self.shuffle = bool(shuffle)
         self.shuffle_buffer_size = int(shuffle_buffer_size) if shuffle else 1
         self.seed = int(seed)
+        self.max_events_per_shard = max_events_per_shard
         self.epoch = 0
         self._passes = 0
 
@@ -327,6 +373,8 @@ class ColliderMLTrackerIterableDataset(IterableDataset):
             for config, _, hits_path, _ in self.shards:
                 if config not in rows:
                     rows[config] = _shard_rows(hits_path)
+                    if max_events_per_shard is not None:
+                        rows[config] = min(rows[config], int(max_events_per_shard))
             events = sum(rows[config] for config, *_ in self.shards)
             samples_per_epoch = events * self.samples_per_event
         self.samples_per_epoch = int(samples_per_epoch)
@@ -375,7 +423,7 @@ class ColliderMLTrackerIterableDataset(IterableDataset):
             for ref in self._my_shards(epoch, rank, world, worker, num_workers):
                 shard = TrackerShard(*ref)
                 events = rng.permutation(len(shard)) if self.shuffle else range(len(shard))
-                for index in events:
+                for index in events[: self.max_events_per_shard]:
                     data = shard.event(int(index))
                     for _ in range(self.samples_per_event):
                         sample = self.transform(dict(data))

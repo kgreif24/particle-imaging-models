@@ -95,7 +95,7 @@ The release has no splits. `holdout_events_per_config` reserves events of each s
 
 The two readers take the tracker hits and truth particles of [ColliderML Release 1](https://huggingface.co/datasets/CERN/ColliderML-Release-1) from the directory layout the `colliderml` package downloads into. They look for `CERN__ColliderML-Release-1` under the config's `data_root`, then under `$COLLIDERML_DATA_DIR`.
 
-A shard holds 1000 events (100 with pileup) in one row group, so events are read a shard at a time. `ColliderMLTrackerIterableDataset` streams shards through a shuffle buffer and is the reader for training; `ColliderMLTrackerDataset` keeps a few shards in memory, gives every index the same random crop on each access, and is the reader for validation. The release has a single split, so choose disjoint `shards` ranges for the two.
+A shard holds 1000 events (100 with pileup, about 7000 in `pileup_only_pu0`) in one row group, so events are read a shard at a time. `ColliderMLTrackerIterableDataset` streams shards through a shuffle buffer and is the reader for training; `ColliderMLTrackerDataset` keeps a few shards in memory, gives every index the same random crop on each access, and is the reader for validation. The release has a single split, so choose disjoint `shards` ranges for the two.
 
 An event has `coord` (N, 3) in mm, `time`, `layer`, `surface` (the sensor within its layer), `instance_particle` (the row of each hit's particle) and the particle table `particle_momentum`, `particle_vertex`, `particle_charge`, `particle_pdg`, `particle_primary`. These transforms prepare it for a model:
 
@@ -103,6 +103,7 @@ An event has `coord` (N, 3) in mm, `time`, `layer`, `surface` (the sensor within
 |---|---|
 | `PhiWedgeCrop` | keeps the hits in a random azimuthal wedge and the particles with hits on `min_layers` layers inside it and `min_pt`; rotates the wedge onto the +x axis |
 | `ParticleTrackParams` | builds `particle` (P, 6): q/pT, η, φ and the compressed production vertex |
+| `ParticleSpecies` | optional: adds the class label `particle_species` (P,), the position of \|pdg\| in `pdg_codes` or one further class for the rest |
 | `Standardize` | shifts and scales the columns of one key |
 | `PairedNoise` | optional: draws one noise vector per row of a key and matches noise to rows by optimal transport, for flow models that start each element from its own noise vector |
 | `SensorSurfaces` | optional: lists the tracker sensors the wedge can see as `sensor` (M, 15), flat rectangles in the coordinates of the standardised hits, and the row of each hit's sensor as `hit_sensor`; for models that take the detector geometry as an input |
@@ -112,12 +113,24 @@ An event has `coord` (N, 3) in mm, `time`, `layer`, `surface` (the sensor within
 | `configs` | `("ttbar_pu0",)` | samples to read |
 | `shards` | `(0, 1)` | range of shard numbers, per sample |
 | `samples_per_event` | `1` | samples drawn from each decoded event |
-| `min_points` | `1` | redraw or skip samples with fewer hits after the transforms |
+| `min_points` | `1` | redraw or skip samples with fewer hits after the transforms; the validation reader replaces an event that stays below it by the next one |
+| `max_events_per_shard` | `None` | stream: use at most this many events, drawn anew, each time a shard is read, so that samples with larger shards do not dominate; validation reader: keep only the first this many events of each shard |
+| `interleave` | `False` | validation reader: take the events round-robin over the shards, so that any leading part of the set mixes all samples equally |
 | `samples_per_epoch` | events × `samples_per_event` | epoch length of the stream |
 
 The recipe `colliderml/pretrain/setflow-v1m1-ttbar-pu0-wedge16` trains `SetFlow-v1m1` on these wedges with unordered hits. Two variants change how a noisy hit learns which hit to become: `-hilbert` orders the hits along a Hilbert curve and tells every hit its position on it, and `-paired` uses `PairedNoise`. Besides `SetFlowEvaluator`, the recipe runs `PanopticProbeEvaluator`, which trains linear probes on the frozen hit features of `SetFlow.encode` (all hits as context, no particles) to separate the hits of the target particles (things) from the rest (stuff) and to group them into tracks, and logs `val/panoptic_probe/*` (ARI, PQ, track PQ/RQ/SQ, thing F1).
 
 ColliderML ships no geometry file. `python -m pimm.datasets.preprocessing.colliderml_surfaces $COLLIDERML_DATA_DIR` fits one rectangle per sensor to the hits of a few shards (they lie on the sensor planes to float precision) and writes `derived/odd_tracker_surfaces.npz`, which `SensorSurfaces` reads. The recipe `colliderml/pretrain/setflow-v1m2-ttbar-pu0-wedge16-sensors` trains `SetFlow-v1m2` with these sensors as an input: the model pulls each generated hit onto one of the sensors it is given, and its `val/*` metrics also report how far generated hits are from the sensors.
+
+The recipe `colliderml/pretrain/setflow-v1m3-pu0-wedge16-sensors-pid` trains on all seven pileup-0 samples in equal parts, for four GPUs and logged to Weights & Biases. Its model, `SetFlow-v1m3`, is `SetFlow-v1m2` with a second head on the particle tokens that classifies the species (e, μ, π, K, p, other) of every particle generated from the hits; the species is an output only and not part of the particle vector. Its `SetFlowEvaluator` adds three groups of `val/*` metrics:
+
+| Keys | Content |
+|---|---|
+| `recon_mae_<column>`, `recon_med_<column>` | mean and median absolute error of q/pT, η, φ and the compressed vertex of the particles generated from the hits, matched to the true ones on q/pT, η, φ |
+| `recon_pid_acc`, `recon_pid_macro_recall`, `recon_pid_auc_<species>` | species the model assigns to the generated particles against that of the matched true ones: accuracy, recall averaged over the species, and the ROC AUC of each species' probability against the rest |
+| `sim_fd`, `sim_kd`, `uncond_fd`, `uncond_kd`, `features/<task>_w1_<feature>` | Fréchet and kernel distance between summary features of generated hit sets (radial and longitudinal quantiles, angular spreads, nearest-neighbour distance, fractions of aligned hit pairs; `pimm/engines/metrics/hit_sets.py`) and those of true hit sets of other validation samples, and the distance of each feature alone |
+
+Every group has `ref_*` counterparts, computed between the truth of different samples: what a model that ignores its context scores (`ref_mae_*`), or what a perfect generator scores at this sample size (`ref_fd`, `ref_kd`). `ref_pid_acc` is the share of the most common species.
 
 ## Your own format
 

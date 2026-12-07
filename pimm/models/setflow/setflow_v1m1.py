@@ -259,8 +259,17 @@ class SetFlow(nn.Module):
         """Weight of the squared velocity error of set ``name`` at flow time ``time``."""
         return 1.0
 
+    def _particle_outputs(self, tokens, keep, role, context):
+        """Further outputs from the output tokens of the kept particles, into ``context``.
+
+        ``keep`` flags the particles that have a token, ``role`` is the role of all.
+        """
+
     def _finish(self, output, context):
         """Add terms to the losses in ``output`` (in place)."""
+
+    def _sampled(self, out, context):
+        """Add entries to the result of :meth:`sample` (in place)."""
 
     def _velocity(
         self, hit, hit_time, hit_role, hit_batch, particle, particle_time, particle_role,
@@ -301,6 +310,9 @@ class SetFlow(nn.Module):
                 hit_batch[hit_keep], context,
             )
             particle_out = self.particle_head(tokens[num_hits:].float())
+            self._particle_outputs(
+                tokens[num_hits:].float(), particle_keep, particle_role, context
+            )
         hit_velocity = hit_out.new_zeros(hit.shape)
         hit_velocity[hit_keep] = hit_out
         particle_velocity = particle_out.new_zeros(particle.shape)
@@ -461,9 +473,11 @@ class SetFlow(nn.Module):
                 ahead = [x + (t1 - t0) * v for x, v in zip(state, slope)]
                 slope = [(v + w) / 2 for v, w in zip(slope, velocity(ahead, t1))]
             state = [x + (t1 - t0) * v for x, v in zip(state, slope)]
-        return {
+        out = {
             "hit": state[0],
             "particle": state[1],
             "hit_role": hit_role,
             "particle_role": particle_role,
         }
+        self._sampled(out, context)
+        return out

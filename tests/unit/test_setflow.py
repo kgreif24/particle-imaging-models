@@ -17,7 +17,8 @@ from pimm.datasets.colliderml import (
     ColliderMLTrackerDataset,
     ColliderMLTrackerIterableDataset,
 )
-from pimm.datasets.transform.collider import PairedNoise, PhiWedgeCrop
+from pimm.datasets.transform.collider import PairedNoise, ParticleSpecies, PhiWedgeCrop
+from pimm.engines.metrics.hit_sets import FEATURE_NAMES
 from pimm.engines.hooks.eval.probes.panoptic import PanopticProbeEvaluator
 from pimm.engines.hooks.eval.probes.setflow import SetFlowEvaluator
 from pimm.models import build_model
@@ -145,6 +146,17 @@ def test_map_dataset_is_deterministic_and_collates(data_root):
     assert batch["particle"].shape[1] == 6
 
 
+def test_map_dataset_replaces_events_that_stay_too_small(data_root):
+    # 10 hits need two of an event's six tracks in the wedge: about every other draw.
+    kwargs = {"shards": (0, 2), "min_points": 10, "max_tries": 1}
+    dataset = _dataset(data_root, ColliderMLTrackerDataset, **kwargs)
+    sizes = [dataset[i]["feat"].shape[0] for i in range(len(dataset))]
+    assert min(sizes) >= 10
+    assert torch.equal(dataset[3]["feat"], dataset[3]["feat"])
+    # The first draws alone leave some samples short.
+    assert min(len(dataset.transform(dataset.get_data(i))["feat"]) for i in range(16)) < 10
+
+
 def test_stream_repeats_and_reshuffles(data_root):
     stream = _dataset(
         data_root, ColliderMLTrackerIterableDataset, shards=(0, 2), min_points=5,
@@ -163,6 +175,59 @@ def test_stream_repeats_and_reshuffles(data_root):
     assert all(torch.equal(a, b) for a, b in zip(first, take(40)))
     # A persistent worker's copy is never told the epoch, yet must reshuffle.
     assert not all(torch.equal(a, b) for a, b in zip(first, take(40)))
+
+
+def test_shard_cap_keeps_the_leading_events_and_interleaves_shards(data_root):
+    full = _dataset(data_root, ColliderMLTrackerDataset, shards=(0, 2))
+    capped = _dataset(
+        data_root, ColliderMLTrackerDataset, shards=(0, 2), max_events_per_shard=3,
+        interleave=True,
+    )
+    assert len(full) == 16 and len(capped) == 6
+    for index in range(len(capped)):
+        shard, event = index % 2, index // 2
+        got, expected = capped.get_data(index), full.get_data(8 * shard + event)
+        assert got["name"] == expected["name"] == f"toy_pu0/{shard:05d}/{event}"
+        # The cut shard still links every hit to its own particle.
+        for key in ("coord", "instance_particle", "particle_momentum", "particle_pdg"):
+            np.testing.assert_array_equal(got[key], expected[key])
+
+    in_order = _dataset(
+        data_root, ColliderMLTrackerDataset, shards=(0, 2), max_events_per_shard=3
+    )
+    assert [in_order.get_data(i)["name"][-7:] for i in range(6)] == [
+        "00000/0", "00000/1", "00000/2", "00001/0", "00001/1", "00001/2",
+    ]  # fmt: skip
+
+
+def test_stream_uses_a_capped_number_of_events_per_shard_read(data_root):
+    def names(shuffle, count):
+        stream = ColliderMLTrackerIterableDataset(
+            data_root, ("toy_pu0",), shards=(0, 2), max_events_per_shard=3,
+            shuffle=shuffle, seed=0,
+        )
+        assert len(stream) == 6
+        iterator = iter(stream)
+        return [next(iterator)["name"] for _ in range(count)]
+
+    # Without shuffling: the first three events of each shard, pass after pass.
+    one_pass = [f"toy_pu0/{shard:05d}/{event}" for shard in range(2) for event in range(3)]
+    assert names(False, 12) == 2 * one_pass
+    # With shuffling every read draws its own three events, so more than six turn up.
+    assert len(set(names(True, 60))) > 6
+
+
+def test_particle_species_labels_the_particles():
+    data = {
+        "particle": np.zeros((5, 6), dtype=np.float32),
+        "particle_pdg": np.array([211, -11, 2212, -321, 1000010020]),
+    }
+    out = ParticleSpecies(pdg_codes=(11, 13, 211, 321, 2212))(data)
+    # Classes e, mu, pi, K, p, other; antiparticles share the class.
+    np.testing.assert_array_equal(out["particle_species"], [2, 0, 4, 3, 5])
+    assert out["particle_species"].dtype == np.int64 and out["particle"].shape == (5, 6)
+    empty = ParticleSpecies()({"particle_pdg": np.zeros(0, dtype=np.int64)})
+    assert empty["particle_species"].shape == (0,)
 
 
 def _toy_batch(sizes=((7, 2), (12, 0), (5, 3)), seed=0):
@@ -316,9 +381,14 @@ def test_evaluator_scores_every_task_and_sampled_sets(data_root):
     expected = {f"val/loss_{task}" for task in TASKS} | {
         "val/loss", "val/sim_chamfer", "val/uncond_chamfer", "val/ref_chamfer",
         "val/sim_track_dist", "val/uncond_track_dist", "val/ref_track_dist",
-        "val/recon_mae_qopt", "val/recon_mae_eta", "val/recon_mae_phi",
-        "val/ref_mae_qopt", "val/ref_mae_eta", "val/ref_mae_phi",
     }  # fmt: skip
+    for prefix in ("recon", "ref"):
+        expected |= {f"val/{prefix}_{kind}_{name}" for kind in ("mae", "med") for name in ("qopt", "eta", "phi")}
+    # Sets are generated for the first of the two batches; the second is the
+    # reference of the feature distances.
+    for prefix in ("sim", "uncond", "ref"):
+        expected |= {f"val/{prefix}_fd", f"val/{prefix}_kd"}
+        expected |= {f"val/features/{prefix}_w1_{name}" for name in FEATURE_NAMES}
     assert set(scalars) == expected
     assert all(np.isfinite(value) for value in scalars.values())
     assert trainer.comm_info["current_metric_value"] == -scalars["val/loss"]
@@ -332,6 +402,25 @@ def test_evaluator_scores_every_task_and_sampled_sets(data_root):
         d = torch.cdist(hits[(index + 1) % len(hits)].double(), hits[index].double())
         distances.append(0.5 * (d.min(dim=0).values.mean() + d.min(dim=1).values.mean()))
     assert scalars["val/ref_chamfer"] == pytest.approx(float(torch.stack(distances).mean()), rel=1e-4)
+
+
+def test_evaluator_reports_errors_of_matched_particles_in_physical_units():
+    hook = SetFlowEvaluator(
+        particle_names=("qopt", "eta", "phi", "vx"),
+        particle_scale=(2.0, 1.0, 1.0, 1.0),
+        match_columns=3,
+    )
+    assert hook.match_columns == 3 and SetFlowEvaluator().match_columns == 3
+
+    true = torch.randn(4, 4)
+    perfect = hook._particle_metrics("recon", [(true[:2], true[:2]), (true[2:], true[2:])])
+    assert perfect["recon_mae_qopt"] == 0 and perfect["recon_med_vx"] == 0
+    # q/pT off by one normalised unit is two in the units of particle_scale.
+    shifted = true + torch.tensor([1.0, 0.0, 0.0, 0.0])
+    metrics = hook._particle_metrics("recon", [(shifted, true)])
+    assert metrics["recon_mae_qopt"] == pytest.approx(2.0)
+    assert metrics["recon_med_qopt"] == pytest.approx(2.0)
+    assert metrics["recon_mae_eta"] == 0
 
 
 @pytest.mark.parametrize("hit_order", [None, "hilbert"])
