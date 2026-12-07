@@ -89,7 +89,10 @@ class SetFlowEvaluator(HookBase):
       most common species: the accuracy of always answering it.
     - ``val/pid_acc``, ``val/pid_macro_recall``, ``val/pid_auc_<name>``: the
       same for the true particles, from ``model.classify`` if the model has
-      it: identification alone, without having to find the track first.
+      it: identification alone, without having to find the track first. The
+      true track parameters are an input here, and the species correlates
+      with them, so this is an upper reference for ``recon_pid_*`` and not
+      a measure of what the hits alone tell.
     - ``val/ref_chamfer``, ``val/ref_track_dist``, ``val/ref_mae_<name>``, ...:
       the same metrics between the truth of one sample and the truth of
       another. A generator that ignores its context scores about this;

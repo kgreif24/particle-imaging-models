@@ -128,7 +128,7 @@ The recipe `colliderml/pretrain/setflow-v1m3-pu0-wedge16-sensors-pid` trains on 
 |---|---|
 | `recon_mae_<column>`, `recon_med_<column>` | mean and median absolute error of q/pT, η, φ and the compressed vertex of the particles generated from the hits, matched to the true ones on q/pT, η, φ |
 | `recon_pid_acc`, `recon_pid_macro_recall`, `recon_pid_auc_<species>` | species the model assigns to the generated particles against that of the matched true ones: accuracy, recall averaged over the species, and the ROC AUC of each species' probability against the rest |
-| `pid_acc`, `pid_macro_recall`, `pid_auc_<species>` | the same for the true particles (`SetFlow-v1m3.classify`): identification alone, without having to find the track first |
+| `pid_acc`, `pid_macro_recall`, `pid_auc_<species>` | the same for the true particles (`SetFlow-v1m3.classify`): identification alone, without having to find the track first. The true track parameters are an input and correlate with the species, so this is an upper reference for `recon_pid_*` |
 | `sim_fd`, `sim_kd`, `uncond_fd`, `uncond_kd`, `features/<task>_w1_<feature>` | Fréchet and kernel distance between summary features of generated hit sets (radial and longitudinal quantiles, angular spreads, nearest-neighbour distance, fractions of aligned hit pairs; `pimm/engines/metrics/hit_sets.py`) and those of true hit sets of other validation samples, and the distance of each feature alone |
 
 Every group has `ref_*` counterparts, computed between the truth of different samples: what a model that ignores its context scores (`ref_mae_*`), or what a perfect generator scores at this sample size (`ref_fd`, `ref_kd`). `ref_pid_acc` is the share of the most common species.

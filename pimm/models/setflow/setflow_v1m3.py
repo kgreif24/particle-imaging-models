@@ -92,7 +92,10 @@ class SetFlowSpecies(SetFlowGeometry):
         flow, at ``time``, where it is all but its true vector: the head then
         answers "which species left this track" without the model having to
         find the track first. The particle vector does not hold the species,
-        so nothing of the label enters.
+        so the label itself does not enter, but the true track parameters do:
+        the species correlates with them (electrons and muons are often
+        produced away from the beam line), so part of what this reads is that
+        prior and not the pattern of the hits.
 
         Returns:
             ``(P, num_species)`` logits, in the row order of ``particle``.
