@@ -29,6 +29,7 @@ Cropping, target selection and normalisation are transforms, see
 
 from __future__ import annotations
 
+import ctypes
 import glob
 import os
 import random
@@ -103,6 +104,20 @@ def _list_column(table, name):
     return values, column.offsets.to_numpy()
 
 
+def _release_memory():
+    """Hand freed memory back to the system.
+
+    Decoding a shard frees several GB of buffers that the allocators keep.
+    Over many shards the resident memory of a reader then drifts to twice
+    what it holds and more, which adds up over the readers of a node.
+    """
+    pa.default_memory_pool().release_unused()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):  # no glibc
+        pass
+
+
 class TrackerShard:
     """One decoded shard: flat hit and particle arrays plus per-event offsets.
 
@@ -133,6 +148,8 @@ class TrackerShard:
         # An event without objects of a type has no row in that table.
         rows = {int(e): i for i, e in enumerate(particles.column("event_id").to_numpy())}
         self.particle_rows = [rows.get(int(e), -1) for e in self.event_ids]
+        del hits, particles
+        _release_memory()
 
     def __len__(self):
         return len(self.event_ids)
@@ -421,6 +438,7 @@ class ColliderMLTrackerIterableDataset(IterableDataset):
         buffer = []
         while True:
             for ref in self._my_shards(epoch, rank, world, worker, num_workers):
+                shard = None  # drop the previous shard before reading the next
                 shard = TrackerShard(*ref)
                 events = rng.permutation(len(shard)) if self.shuffle else range(len(shard))
                 for index in events[: self.max_events_per_shard]:

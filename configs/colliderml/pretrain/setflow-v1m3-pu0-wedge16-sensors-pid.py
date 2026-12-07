@@ -29,9 +29,10 @@ _base_ = ["./setflow-v1m2-ttbar-pu0-wedge16-sensors.py"]
 
 batch_size = 1024  # total: 256 per GPU on four GPUs
 batch_size_val = 256  # total: the evaluators run on one GPU with a quarter of it
-# One reader makes about 700 samples a second and holds a decoded shard (up to
-# 5 GB for pileup_only): eight per GPU are plenty.
-num_worker = 32
+# One reader makes 400 to 700 samples a second, against the 1100 a GPU trains
+# on, and grows to about 3.5 GB of host memory over 24 epochs: six per GPU
+# leave room on a 256 GB node.
+num_worker = 24
 use_wandb = True
 wandb_entity = "slac-cross-detector-fms"
 wandb_project = "ColliderML"
