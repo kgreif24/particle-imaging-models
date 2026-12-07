@@ -111,13 +111,33 @@ def test_sample_returns_the_species_logits_of_every_particle():
     assert out["particle_species"].abs().sum(dim=1).min() > 0
 
 
+def test_classify_reads_the_species_of_the_true_particles():
+    model = _toy_model().eval()
+    batch = _toy_batch()
+    # The sign of a particle's first column as its "species": the head can
+    # read it off the nearly clean particle vector that classify() feeds in.
+    batch["particle_species"] = (batch["particle"][:, 0] > 0).long()
+    optimizer = torch.optim.Adam(model.parameters(), lr=3e-3)
+    for step in range(150):
+        generator = torch.Generator().manual_seed(step)
+        loss = model(batch, task="recon", generator=generator)["loss"]
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+    logits = model.classify(batch, generator=torch.Generator().manual_seed(0))
+    assert logits.shape == (len(batch["particle"]), NUM_SPECIES)
+    assert torch.equal(logits.argmax(dim=1), batch["particle_species"])
+    again = model.classify(batch, generator=torch.Generator().manual_seed(0))
+    torch.testing.assert_close(logits, again)
+
+
 def test_evaluator_scores_species_probabilities():
     hook = SetFlowEvaluator(pid_names=("e", "pi", "K"))
     label = torch.tensor([0, 1, 1, 2])
 
     perfect = 5.0 * F.one_hot(label, 3)
     metrics = hook._species_metrics(
-        [(perfect[:2], label[:2]), (perfect[2:], label[2:])]
+        "recon_pid", [(perfect[:2], label[:2]), (perfect[2:], label[2:])]
     )
     assert metrics["recon_pid_acc"] == metrics["recon_pid_macro_recall"] == 1
     assert all(metrics[f"recon_pid_auc_{name}"] == 1 for name in ("e", "pi", "K"))
@@ -125,7 +145,7 @@ def test_evaluator_scores_species_probabilities():
 
     # The species mix as the answer for every particle: no separation.
     prior = torch.tensor([0.25, 0.5, 0.25]).log().expand(4, 3)
-    metrics = hook._species_metrics([(prior, label)])
+    metrics = hook._species_metrics("recon_pid", [(prior, label)])
     assert metrics["recon_pid_acc"] == pytest.approx(metrics["ref_pid_acc"])
     assert metrics["recon_pid_macro_recall"] == pytest.approx(1 / 3)
     assert all(

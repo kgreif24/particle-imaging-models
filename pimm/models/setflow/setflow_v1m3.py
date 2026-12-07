@@ -9,6 +9,8 @@ token knows little about the particle it will become and the head falls back
 on the species mix; at the end it sees the finished track among the hits.
 :meth:`sample` returns the logits of its last step, so the species is read
 out as a probability and not drawn like the track parameters.
+:meth:`classify` gives the logits for the true particles instead of generated
+ones, which separates identifying a track from finding it.
 
 The species is an output only: it is not part of the particle vector, so the
 flow losses are those of ``SetFlow-v1m2`` and the ``sim`` task (hits from
@@ -22,6 +24,7 @@ Batch keys, in addition to those of ``SetFlow-v1m2``::
 
 from __future__ import annotations
 
+import torch
 import torch.nn.functional as F
 
 from pimm.models.builder import MODELS
@@ -80,3 +83,38 @@ class SetFlowSpecies(SetFlowGeometry):
     def _sampled(self, out, context):
         # Logits of the last step of the flow, when the particles are all but final.
         out["particle_species"] = context["species_logits"]
+
+    @torch.no_grad()
+    def classify(self, input_dict, time=0.95, generator=None):
+        """Species logits of the true particles of a batch, given its hits.
+
+        Every particle enters as a target of the ``recon`` task late in the
+        flow, at ``time``, where it is all but its true vector: the head then
+        answers "which species left this track" without the model having to
+        find the track first. The particle vector does not hold the species,
+        so nothing of the label enters.
+
+        Returns:
+            ``(P, num_species)`` logits, in the row order of ``particle``.
+        """
+        hit, particle, hit_batch, particle_batch, batch_size = self._unpack(input_dict)
+        tasks = self._tasks("recon", batch_size, hit.device, generator)
+        hit_role, particle_role = self._roles(
+            tasks, hit, hit_batch, particle_batch, batch_size, generator
+        )
+        noise = torch.randn(particle.shape, device=hit.device, generator=generator)
+        context = self._context(input_dict)
+        self._velocity(
+            hit,
+            hit.new_ones(len(hit)),
+            hit_role,
+            hit_batch,
+            time * particle + (1 - time) * noise,
+            particle.new_full((len(particle),), time),
+            particle_role,
+            particle_batch,
+            batch_size,
+            hit_rank=self._hit_rank(hit, hit_batch, hit_role, batch_size),
+            context=context,
+        )
+        return context["species_logits"]

@@ -87,6 +87,9 @@ class SetFlowEvaluator(HookBase):
       species in ``pid_names`` the ROC AUC of its probability against the
       rest (0.5 is no separation). ``val/ref_pid_acc`` is the share of the
       most common species: the accuracy of always answering it.
+    - ``val/pid_acc``, ``val/pid_macro_recall``, ``val/pid_auc_<name>``: the
+      same for the true particles, from ``model.classify`` if the model has
+      it: identification alone, without having to find the track first.
     - ``val/ref_chamfer``, ``val/ref_track_dist``, ``val/ref_mae_<name>``, ...:
       the same metrics between the truth of one sample and the truth of
       another. A generator that ignores its context scores about this;
@@ -314,9 +317,13 @@ class SetFlowEvaluator(HookBase):
             rows, cols = _match(fake, true, self.match_columns)
             pairs.setdefault("recon", []).append((fake[rows], true[cols]))
             if species is not None:
-                pairs.setdefault("species", []).append(
+                pairs.setdefault("recon_pid", []).append(
                     (species[0][index][rows], species[1][index][cols])
                 )
+        if species is not None and callable(getattr(model, "classify", None)):
+            with amp:
+                logits = model.classify(batch, generator=generator)
+            pairs.setdefault("pid", []).append((logits, batch["particle_species"]))
 
         # Reference: the truth of the next sample in the batch stands in for a prediction.
         for index in range(len(true_hits)):
@@ -361,23 +368,21 @@ class SetFlowEvaluator(HookBase):
             metrics[f"{prefix}_med_{name}"] = error[:, index].median().item()
         return metrics
 
-    def _species_metrics(self, pairs):
-        """Species metrics from ``(logits, true species)`` of matched particles."""
+    def _species_metrics(self, prefix, pairs):
+        """``<prefix>_*`` metrics from ``(logits, true species)`` of particles."""
         logits = torch.cat([pair[0] for pair in pairs]).float().cpu()
         label = torch.cat([pair[1] for pair in pairs]).reshape(-1).cpu().numpy()
         probability = logits.softmax(dim=1).numpy()
         right = probability.argmax(axis=1) == label
         metrics = {
-            "recon_pid_acc": float(right.mean()),
-            "recon_pid_macro_recall": float(
+            f"{prefix}_acc": float(right.mean()),
+            f"{prefix}_macro_recall": float(
                 np.mean([right[label == index].mean() for index in np.unique(label)])
             ),
             "ref_pid_acc": float(np.bincount(label).max() / len(label)),
         }
         for index, name in enumerate(self.pid_names):
-            metrics[f"recon_pid_auc_{name}"] = auc(
-                probability[:, index], label == index
-            )
+            metrics[f"{prefix}_auc_{name}"] = auc(probability[:, index], label == index)
         return metrics
 
     def _generation_metrics(self, features):
@@ -465,8 +470,9 @@ class SetFlowEvaluator(HookBase):
         for prefix in ("recon", "ref"):
             if prefix in pairs:
                 metrics.update(self._particle_metrics(prefix, pairs[prefix]))
-        if "species" in pairs:
-            metrics.update(self._species_metrics(pairs["species"]))
+        for prefix in ("recon_pid", "pid"):
+            if prefix in pairs:
+                metrics.update(self._species_metrics(prefix, pairs[prefix]))
         metrics.update(self._generation_metrics(features))
         metrics = {key: value for key, value in metrics.items() if math.isfinite(value)}
         task_losses = [
