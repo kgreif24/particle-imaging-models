@@ -241,13 +241,34 @@ class SetFlow(nn.Module):
 
     # --------------------------------------------------------------- network
 
+    # Hooks for models that extend this one (see ``setflow_v1m2.py``).
+
+    def _context(self, input_dict) -> dict | None:
+        """Extra inputs of a batch, handed to the other hooks; ``None`` here."""
+        return None
+
+    def _hit_tokens(self, hit, batch, context):
+        """Embedding of the kept hits (before rank, time and set embeddings)."""
+        return self.hit_embed(hit)
+
+    def _hit_velocity(self, tokens, hit, time, batch, context):
+        """Velocity of the kept hits from their output tokens."""
+        return self.hit_head(tokens)
+
+    def _loss_weight(self, name, time):
+        """Weight of the squared velocity error of set ``name`` at flow time ``time``."""
+        return 1.0
+
+    def _finish(self, output, context):
+        """Add terms to the losses in ``output`` (in place)."""
+
     def _velocity(
         self, hit, hit_time, hit_role, hit_batch, particle, particle_time, particle_role,
-        particle_batch, batch_size, hit_rank=None,
+        particle_batch, batch_size, hit_rank=None, context=None,
     ):
         """Predicted velocity of every hit and particle; zero for absent ones."""
         hit_keep, particle_keep = hit_role != ABSENT, particle_role != ABSENT
-        hit_tokens = self.hit_embed(hit[hit_keep])
+        hit_tokens = self._hit_tokens(hit[hit_keep], hit_batch[hit_keep], context)
         if self.rank_embed is not None:
             assert hit_rank is not None, "an ordered model needs hit_rank"
             hit_tokens = hit_tokens + self.rank_embed(hit_rank[hit_keep][:, None])
@@ -275,7 +296,10 @@ class SetFlow(nn.Module):
         num_hits = int(hit_keep.sum())
         # The heads set the precision of the generated vectors: keep them in float32.
         with torch.autocast(device_type=x.device.type, enabled=False):
-            hit_out = self.hit_head(tokens[:num_hits].float())
+            hit_out = self._hit_velocity(
+                tokens[:num_hits].float(), hit[hit_keep].float(), hit_time[hit_keep],
+                hit_batch[hit_keep], context,
+            )
             particle_out = self.particle_head(tokens[num_hits:].float())
         hit_velocity = hit_out.new_zeros(hit.shape)
         hit_velocity[hit_keep] = hit_out
@@ -358,17 +382,19 @@ class SetFlow(nn.Module):
             target = role == TARGET
             t = torch.where(target, time[batch], 1.0)
             inputs += [t[:, None] * x + (1 - t[:, None]) * noise, t, role, batch]
-            errors[name] = (x - noise, target)
+            errors[name] = (x - noise, target, t)
 
         hit_rank = self._hit_rank(hit, hit_batch, hit_role, batch_size)
+        context = self._context(input_dict)
         hit_velocity, particle_velocity = self._velocity(
-            *inputs, batch_size=batch_size, hit_rank=hit_rank
+            *inputs, batch_size=batch_size, hit_rank=hit_rank, context=context
         )
         velocity = {"hit": hit_velocity, "particle": particle_velocity}
         output = {}
         for name, batch in (("hit", hit_batch), ("particle", particle_batch)):
-            truth, target = errors[name]
+            truth, target, t = errors[name]
             error = (velocity[name] - truth).pow(2).mean(dim=1) * target
+            error = error * self._loss_weight(name, t)
             losses[name] = error.sum() / target.sum().clamp(min=1)
             # Per-task loss, only for tasks with targets in this batch.
             for index, task_name in enumerate(TASKS):
@@ -380,6 +406,7 @@ class SetFlow(nn.Module):
         output["loss"] = (
             self.hit_loss_weight * losses["hit"] + self.particle_loss_weight * losses["particle"]
         )
+        self._finish(output, context)
         return output
 
     # -------------------------------------------------------------- sampling
@@ -415,13 +442,14 @@ class SetFlow(nn.Module):
 
         # Ranks from the true hits only fix which output row takes which rank.
         hit_rank = self._hit_rank(hit, hit_batch, hit_role, batch_size)
+        context = self._context(input_dict)
 
         def velocity(state, t):
             times = [torch.where(target[:, 0], t, 1.0) for target in targets]
             out = self._velocity(
                 state[0], times[0], hit_role, hit_batch,
                 state[1], times[1], particle_role, particle_batch, batch_size,
-                hit_rank=hit_rank,
+                hit_rank=hit_rank, context=context,
             )
             return [v * target for v, target in zip(out, targets)]
 
