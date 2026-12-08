@@ -19,6 +19,15 @@ _PARTICLE_KEYS = (
 )
 # Larger than any ``layer`` value, to pack (particle, layer) into one integer.
 _LAYER_BASE = 100_000
+# Larger than any surface_id, to pack (layer, surface) into one integer.
+_SURFACE_BASE = 100_000
+
+
+def sensor_key(layer, surface):
+    """Unique integer per sensor from ``layer`` (volume * 1000 + layer) and ``surface_id``."""
+    return np.asarray(layer, dtype=np.int64) * _SURFACE_BASE + np.asarray(
+        surface, dtype=np.int64
+    )
 
 
 @TRANSFORMS.register_module()
@@ -240,9 +249,6 @@ class SensorSurfaces:
         return self._cache[path]
 
     def __call__(self, data_dict):
-        # Imported here: the preprocessing module imports the dataset package.
-        from pimm.datasets.preprocessing.colliderml_surfaces import _SURFACE_BASE, sensor_key
-
         geometry = self._geometry()
         phi_center = data_dict["wedge_phi"]
         dphi = (geometry["phi"] - phi_center + np.pi) % (2 * np.pi) - np.pi
