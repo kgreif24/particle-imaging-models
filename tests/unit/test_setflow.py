@@ -23,12 +23,14 @@ from pimm.engines.hooks.eval.probes.panoptic import PanopticProbeEvaluator
 from pimm.engines.hooks.eval.probes.setflow import SetFlowEvaluator
 from pimm.models import build_model
 from pimm.models.setflow.setflow_v1m1 import (
+    ABSENT,
     CONTEXT,
     MASK,
     RECON,
     SIM,
     TARGET,
     TASKS,
+    UNCOND,
     SetFlow,
 )
 
@@ -283,6 +285,46 @@ def test_hit_rank_orders_each_role_of_each_sample():
     rank = _toy_model(hit_order="z")._hit_rank(line, zeros, zeros + TARGET, 1)
     assert rank is not None
     assert torch.equal(rank.argsort(), line[:, 0].argsort())
+
+
+def test_mask_particle_prob_shows_whole_particle_sets():
+    sizes = tuple((6 + k % 5, 1 + k % 3) for k in range(400))
+    batch = _toy_batch(sizes=sizes)
+    task = torch.tensor([MASK, RECON, SIM, UNCOND] * 100)
+
+    def roles(prob):
+        model = _toy_model(mask_particle_prob=prob)
+        hit, _, hit_batch, particle_batch, size = model._unpack(batch)
+        generator = torch.Generator().manual_seed(0)
+        out = model._roles(task, hit, hit_batch, particle_batch, size, generator)
+        return out, particle_batch, generator.get_state()
+
+    (hit_off, particle_off), particle_batch, state_off = roles(0.0)
+    (hit_half, particle_half), _, _ = roles(0.5)
+    (_, particle_all), _, _ = roles(1.0)
+    (_, particle_default), _, state_default = roles(0.0)
+    masked = task[particle_batch] == MASK
+
+    # Off: particles of mask samples are absent and no extra random numbers are drawn.
+    assert (particle_off[masked] == ABSENT).all()
+    assert torch.equal(state_off, state_default)
+    assert torch.equal(particle_off, particle_default)
+    # The option touches neither the hits nor the particles of the other tasks.
+    assert torch.equal(hit_half, hit_off)
+    assert torch.equal(particle_half[~masked], particle_off[~masked])
+    assert (particle_all[masked] == CONTEXT).all()
+    # Half of the mask samples show their particles, always the whole set.
+    shown = torch.zeros(len(sizes), dtype=torch.long).index_add_(
+        0, particle_batch, (particle_half == CONTEXT).long()
+    )
+    counts = torch.bincount(particle_batch, minlength=len(sizes))
+    mask_samples = task == MASK
+    some, every = shown[mask_samples] > 0, shown[mask_samples] == counts[mask_samples]
+    assert torch.equal(some, every)
+    assert 0.35 < some.float().mean() < 0.65
+
+    with pytest.raises(ValueError):
+        _toy_model(mask_particle_prob=1.5)
 
 
 @pytest.mark.parametrize("task", [None, *TASKS])

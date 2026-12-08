@@ -7,13 +7,16 @@ role:
     task     hits                         particles
     recon    context                      target      hits -> particles
     sim      target                       context     particles -> hits
-    mask     split into context / target  absent      some hits -> the other hits
+    mask     split into context / target  absent *    some hits -> the other hits
     uncond   target                       absent      nothing -> hits
 
 A context element enters the transformer clean, at flow time 1. A target
 element enters as ``x_t = t * x + (1 - t) * noise`` and the model regresses its
 velocity ``x - noise`` (rectified flow), so every task is conditional
-generation of one set given another. Absent sets contribute no tokens. All
+generation of one set given another. Absent sets contribute no tokens.
+(*) With ``mask_particle_prob`` a ``mask`` sample keeps its particles as
+clean context with that probability, so some hits are generated from the
+other hits and the particles. All
 tokens of a sample attend to each other; a token is identified only by the
 Fourier embedding of its own continuous vector, so there are no detector
 element indices or other categorical inputs.
@@ -78,6 +81,10 @@ class SetFlow(nn.Module):
         halfspace_prob: Probability that a ``mask`` sample hides the hits on
             one side of a random plane (the given fraction of them) instead of
             a random subset.
+        mask_particle_prob: Probability that a ``mask`` sample has its
+            particles as context; otherwise they are absent. ``0`` (the
+            default) draws no random numbers for it, so earlier runs
+            reproduce exactly.
         hit_loss_weight, particle_loss_weight: Weights of the two flow losses.
         enable_flash: Use FlashAttention on CUDA; otherwise padded attention.
         hit_order: Space-filling curve that orders the hits: ``"z"``,
@@ -106,6 +113,7 @@ class SetFlow(nn.Module):
         task_probs=None,
         mask_ratio=(0.2, 0.9),
         halfspace_prob=0.5,
+        mask_particle_prob=0.0,
         hit_loss_weight=1.0,
         particle_loss_weight=1.0,
         enable_flash=True,
@@ -128,6 +136,11 @@ class SetFlow(nn.Module):
         self.register_buffer("task_probs", probs / probs.sum(), persistent=False)
         self.mask_ratio = tuple(mask_ratio)
         self.halfspace_prob = float(halfspace_prob)
+        if not 0.0 <= mask_particle_prob <= 1.0:
+            raise ValueError(
+                f"mask_particle_prob must be in [0, 1], got {mask_particle_prob}"
+            )
+        self.mask_particle_prob = float(mask_particle_prob)
         self.hit_loss_weight = float(hit_loss_weight)
         self.particle_loss_weight = float(particle_loss_weight)
 
@@ -210,6 +223,11 @@ class SetFlow(nn.Module):
             targets = self._mask_targets(hit, hit_batch, batch_size, generator)
             hit_role[masked & ~targets] = CONTEXT
         particle_role = torch.tensor(_PARTICLE_ROLE, device=task.device)[task[particle_batch]]
+        if self.mask_particle_prob > 0 and masked.any():
+            present = torch.rand(batch_size, device=task.device, generator=generator)
+            present = present < self.mask_particle_prob
+            shown = (task[particle_batch] == MASK) & present[particle_batch]
+            particle_role[shown] = CONTEXT
         return hit_role, particle_role
 
     def _hit_rank(self, hit, hit_batch, hit_role, batch_size):
