@@ -34,19 +34,11 @@ import numpy as np
 import pyarrow.parquet as pq
 
 from pimm.datasets.colliderml import resolve_shards
+from pimm.datasets.transform.collider import sensor_key
 
 __all__ = ["fit_surface", "fit_surfaces", "save_surfaces", "sensor_key"]
 
 _COLUMNS = ("x", "y", "z", "volume_id", "layer_id", "surface_id")
-# Larger than any surface_id, to pack (layer, surface) into one integer.
-_SURFACE_BASE = 100_000
-
-
-def sensor_key(layer, surface):
-    """Unique integer per sensor from ``layer`` (volume * 1000 + layer) and ``surface_id``."""
-    return np.asarray(layer, dtype=np.int64) * _SURFACE_BASE + np.asarray(
-        surface, dtype=np.int64
-    )
 
 
 def _positive(axis, center):
