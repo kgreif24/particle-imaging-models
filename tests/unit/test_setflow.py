@@ -327,6 +327,103 @@ def test_mask_particle_prob_shows_whole_particle_sets():
         _toy_model(mask_particle_prob=1.5)
 
 
+def test_particle_order_ranks_each_sample_by_descending_pt():
+    # Off by default: no ranks and no parameters for them.
+    plain = _toy_model()
+    assert plain.particle_rank_embed is None
+    assert plain._particle_rank(torch.randn(3, 6), torch.zeros(3, dtype=torch.long), 1) is None
+
+    model = _toy_model(particle_order="pt")
+    batch = _toy_batch(sizes=((7, 4), (12, 0), (5, 3)))
+    _, particle, _, particle_batch, size = model._unpack(batch)
+    rank = model._particle_rank(particle, particle_batch, size)
+    assert rank is not None
+    for sample in range(size):
+        chosen = particle_batch == sample
+        count = int(chosen.sum())
+        # Ranks of a sample are (k + 0.5) / n, the smallest |q / pT| first.
+        expected = (torch.arange(count) + 0.5) / count
+        torch.testing.assert_close(rank[chosen].sort().values, expected)
+        assert torch.equal(rank[chosen].argsort(), particle[chosen, 0].abs().argsort())
+
+    with pytest.raises(ValueError):
+        _toy_model(particle_order="eta")
+
+
+def test_particle_rank_reaches_the_particle_tokens():
+    model = _toy_model(particle_order="pt")
+    batch = _toy_batch()
+    for task in TASKS:
+        model.zero_grad()
+        model(batch, task=task)["loss"].backward()
+        assert all(p.grad is not None for p in model.parameters())
+
+    model.eval()
+    hit, particle, hit_batch, particle_batch, size = model._unpack(batch)
+    task = torch.full((size,), RECON)
+    hit_role, particle_role = model._roles(task, hit, hit_batch, particle_batch, size, None)
+    rank = model._particle_rank(particle, particle_batch, size)
+    assert rank is not None
+    swapped = rank.clone()
+    swapped[[0, 1]] = rank[[1, 0]]  # the two particles of the first sample
+
+    def velocity(particle_rank):
+        with torch.no_grad():
+            return model._velocity(
+                hit, torch.ones(len(hit)), hit_role, hit_batch,
+                particle, torch.full((len(particle),), 0.5), particle_role, particle_batch, size,
+                particle_rank=particle_rank,
+            )[1]  # fmt: skip
+
+    # A particle token is told its rank; the other samples do not see the swap.
+    assert not torch.allclose(velocity(rank)[:2], velocity(swapped)[:2], atol=1e-5)
+    torch.testing.assert_close(velocity(rank)[2:], velocity(swapped)[2:], atol=1e-5, rtol=1e-4)
+
+    out = model.sample(batch, "recon", num_steps=3, generator=torch.Generator().manual_seed(0))
+    assert out["particle"].shape == batch["particle"].shape
+    assert torch.isfinite(out["particle"]).all()
+
+
+def test_evaluator_scores_ordered_particles_row_by_row():
+    class Echo:
+        """Stands in for a model: generates the true sets, the leading two particles swapped."""
+
+        particle_order: Any = "pt"
+
+        def __init__(self, swap):
+            self.swap = swap
+
+        def sample(self, batch, task, **kwargs):
+            particle = batch["particle"].clone()
+            if self.swap:
+                particle[[0, 1]] = particle[[1, 0]]
+            return {"hit": batch["feat"], "particle": particle}
+
+    hook = SetFlowEvaluator()
+    batch = _toy_batch()  # two, no and three particles
+    amp = torch.autocast(device_type="cpu", enabled=False)
+
+    def score(model):
+        sums, counts, pairs = {}, {}, {}
+        hook._sample_metrics(model, batch, None, amp, sums, counts, pairs, {})
+        match = sums.get("recon_row_match", 0.0) / counts.get("recon_row_match", 1)
+        return match, pairs
+
+    match, pairs = score(Echo(swap=False))
+    assert match == 1.0
+    assert hook._particle_metrics("recon_row", pairs["recon_row"])["recon_row_mae_qopt"] == 0
+    # Swapped rows: the matching still finds the particles, the rows are wrong.
+    match, pairs = score(Echo(swap=True))
+    assert match == pytest.approx(3 / 5)
+    assert hook._particle_metrics("recon", pairs["recon"])["recon_mae_qopt"] == 0
+    assert hook._particle_metrics("recon_row", pairs["recon_row"])["recon_row_mae_qopt"] > 0
+    # An unordered model has no row to compare with.
+    plain = Echo(swap=False)
+    plain.particle_order = None
+    match, pairs = score(plain)
+    assert "recon_row" not in pairs and match == 0.0
+
+
 @pytest.mark.parametrize("task", [None, *TASKS])
 @pytest.mark.parametrize("hit_order", [None, "hilbert"])
 def test_every_task_trains_every_parameter(task, hit_order):

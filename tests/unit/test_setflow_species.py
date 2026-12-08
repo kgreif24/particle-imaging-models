@@ -131,6 +131,18 @@ def test_classify_reads_the_species_of_the_true_particles():
     torch.testing.assert_close(logits, again)
 
 
+def test_classify_and_sample_run_with_ordered_particles():
+    model = _toy_model(particle_order="pt").eval()
+    batch = _toy_batch()
+    shape = (len(batch["particle"]), NUM_SPECIES)
+    logits = model.classify(batch, generator=torch.Generator().manual_seed(0))
+    assert logits.shape == shape and torch.isfinite(logits).all()
+    out = model.sample(
+        batch, "recon", num_steps=2, generator=torch.Generator().manual_seed(0)
+    )
+    assert out["particle_species"].shape == shape
+
+
 def test_evaluator_scores_species_probabilities():
     hook = SetFlowEvaluator(pid_names=("e", "pi", "K"))
     label = torch.tensor([0, 1, 1, 2])

@@ -87,6 +87,12 @@ class SetFlowEvaluator(HookBase):
       absolute error of the first ``len(particle_names)`` particle columns,
       after matching generated to true particles one to one.
       ``val/recon_mae_<group>`` is the mean over the columns of a group.
+    - ``val/recon_row_mae_<name>``, ``val/recon_row_med_<name>``,
+      ``val/recon_row_match``: for a model that orders its particles
+      (``particle_order``), the same errors without the matching: generated
+      particle ``k`` against the true particle whose rank it was given. And
+      the fraction of generated particles that the matching pairs with that
+      true particle.
     - ``val/recon_pid_acc``, ``val/recon_pid_macro_recall``,
       ``val/recon_pid_auc_<name>``: for a model whose ``sample`` returns
       species logits (``particle_species``, see ``SetFlow-v1m3``) and a batch
@@ -338,6 +344,10 @@ class SetFlowEvaluator(HookBase):
                 continue
             rows, cols = _match(fake, true, self.match_columns)
             pairs.setdefault("recon", []).append((fake[rows], true[cols]))
+            if getattr(model, "particle_order", None) is not None:
+                # Row k was generated with the rank of true particle k.
+                pairs.setdefault("recon_row", []).append((fake, true))
+                add("recon_row_match", float((rows == cols).sum()), len(rows))
             if species is not None:
                 pairs.setdefault("recon_pid", []).append(
                     (species[0][index][rows], species[1][index][cols])
@@ -501,7 +511,7 @@ class SetFlowEvaluator(HookBase):
             )
 
         metrics = {key: total / counts[key] for key, total in sums.items()}
-        for prefix in ("recon", "ref"):
+        for prefix in ("recon", "recon_row", "ref"):
             if prefix in pairs:
                 metrics.update(self._particle_metrics(prefix, pairs[prefix]))
         for prefix in ("recon_pid", "pid"):

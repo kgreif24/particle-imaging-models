@@ -119,5 +119,6 @@ class SetFlowSpecies(SetFlowGeometry):
             batch_size,
             hit_rank=self._hit_rank(hit, hit_batch, hit_role, batch_size),
             context=context,
+            particle_rank=self._particle_rank(particle, particle_batch, batch_size),
         )
         return context["species_logits"]

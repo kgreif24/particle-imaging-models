@@ -26,6 +26,9 @@ is to become. With ``hit_order`` the hits are ordered along a space-filling
 curve through their true positions (the serialization of the Panda models) and
 every hit token also carries its position along the curve as a number in
 ``(0, 1)``, so the ``k``-th target always becomes the ``k``-th hit.
+With ``particle_order`` the particles are ordered in the same way, by
+descending transverse momentum: the ``k``-th target particle always becomes
+the ``k``-th hardest one.
 
 The number of target elements is given by the number of target tokens: this
 model does not predict multiplicities.
@@ -93,6 +96,11 @@ class SetFlow(nn.Module):
         order_range: The curve covers ``[-order_range, order_range]`` in each
             normalised hit coordinate; hits outside are clamped to the edge.
         order_depth: Bits per coordinate of the curve's grid.
+        particle_order: ``"pt"`` orders the particles of a sample by descending
+            transverse momentum, read as ascending ``|q / pT|`` from the first
+            particle column (which must be centred on zero), and gives every
+            particle token its position in that order; ``None`` leaves them
+            unordered.
     """
 
     task_probs: torch.Tensor
@@ -120,6 +128,7 @@ class SetFlow(nn.Module):
         hit_order=None,
         order_range=4.0,
         order_depth=12,
+        particle_order=None,
     ):
         super().__init__()
         if hit_order is not None and hit_dim != 3:
@@ -127,6 +136,9 @@ class SetFlow(nn.Module):
         self.hit_order = hit_order
         self.order_range = float(order_range)
         self.order_depth = int(order_depth)
+        if particle_order not in (None, "pt"):
+            raise ValueError(f"particle_order must be None or 'pt', got {particle_order!r}")
+        self.particle_order = particle_order
         if task_probs is None:
             task_probs = {"recon": 0.3, "sim": 0.3, "mask": 0.3, "uncond": 0.1}
         unknown = set(task_probs) - set(TASKS)
@@ -151,6 +163,12 @@ class SetFlow(nn.Module):
         self.rank_embed = (
             FourierEmbed(1, embed_dim, num_bands=num_bands, min_freq=0.5, max_freq=2048.0)
             if hit_order is not None
+            else None
+        )
+        # A wedge holds up to a few tens of particles: ranks differ by 1e-2 or more.
+        self.particle_rank_embed = (
+            FourierEmbed(1, embed_dim, num_bands=num_bands, min_freq=0.5, max_freq=128.0)
+            if particle_order is not None
             else None
         )
         self.set_embed = nn.Parameter(torch.zeros(2, embed_dim))
@@ -252,6 +270,24 @@ class SetFlow(nn.Module):
         rank[order] = torch.arange(len(order), device=hit.device) - starts[group[order]]
         return (rank + 0.5) / counts[group]
 
+    def _particle_rank(self, particle, particle_batch, batch_size):
+        """Position of each particle in the pT order of its sample, in ``(0, 1)``.
+
+        The hardest of ``n`` particles has rank ``0.5 / n``, the softest
+        ``(n - 0.5) / n``. As for the hits, the ranks of ``n`` targets are
+        always ``(k + 0.5) / n``: to generate, hand them out in any order.
+        Returns ``None`` when the model is unordered.
+        """
+        if self.particle_order is None:
+            return None
+        order = torch.argsort(particle[:, 0].abs(), stable=True)  # |q / pT|
+        order = order[torch.argsort(particle_batch[order], stable=True)]
+        counts = torch.bincount(particle_batch, minlength=batch_size)
+        starts = counts.cumsum(0) - counts
+        rank = torch.empty_like(order)
+        rank[order] = torch.arange(len(order), device=particle.device) - starts[particle_batch[order]]
+        return (rank + 0.5) / counts[particle_batch]
+
     def _tasks(self, task, batch_size, device, generator):
         if task is not None:
             return torch.full((batch_size,), TASKS.index(task), device=device)
@@ -291,7 +327,7 @@ class SetFlow(nn.Module):
 
     def _velocity(
         self, hit, hit_time, hit_role, hit_batch, particle, particle_time, particle_role,
-        particle_batch, batch_size, hit_rank=None, context=None,
+        particle_batch, batch_size, hit_rank=None, context=None, particle_rank=None,
     ):
         """Predicted velocity of every hit and particle; zero for absent ones."""
         hit_keep, particle_keep = hit_role != ABSENT, particle_role != ABSENT
@@ -299,10 +335,16 @@ class SetFlow(nn.Module):
         if self.rank_embed is not None:
             assert hit_rank is not None, "an ordered model needs hit_rank"
             hit_tokens = hit_tokens + self.rank_embed(hit_rank[hit_keep][:, None])
+        particle_tokens = self.particle_embed(particle[particle_keep])
+        if self.particle_rank_embed is not None:
+            assert particle_rank is not None, "an ordered model needs particle_rank"
+            particle_tokens = particle_tokens + self.particle_rank_embed(
+                particle_rank[particle_keep][:, None]
+            )
         tokens = torch.cat(
             [
                 hit_tokens + self.time_embed(hit_time[hit_keep]) + self.set_embed[0],
-                self.particle_embed(particle[particle_keep])
+                particle_tokens
                 + self.time_embed(particle_time[particle_keep])
                 + self.set_embed[1],
             ]
@@ -415,9 +457,11 @@ class SetFlow(nn.Module):
             errors[name] = (x - noise, target, t)
 
         hit_rank = self._hit_rank(hit, hit_batch, hit_role, batch_size)
+        particle_rank = self._particle_rank(particle, particle_batch, batch_size)
         context = self._context(input_dict)
         hit_velocity, particle_velocity = self._velocity(
-            *inputs, batch_size=batch_size, hit_rank=hit_rank, context=context
+            *inputs, batch_size=batch_size, hit_rank=hit_rank, context=context,
+            particle_rank=particle_rank,
         )
         velocity = {"hit": hit_velocity, "particle": particle_velocity}
         output = {}
@@ -476,8 +520,9 @@ class SetFlow(nn.Module):
             for x, target in zip((hit, particle), targets)
         ]
 
-        # Ranks from the true hits only fix which output row takes which rank.
+        # Ranks from the true sets only fix which output row takes which rank.
         hit_rank = self._hit_rank(hit, hit_batch, hit_role, batch_size)
+        particle_rank = self._particle_rank(particle, particle_batch, batch_size)
         context = self._context(input_dict)
 
         def velocity(state, t):
@@ -485,7 +530,7 @@ class SetFlow(nn.Module):
             out = self._velocity(
                 state[0], times[0], hit_role, hit_batch,
                 state[1], times[1], particle_role, particle_batch, batch_size,
-                hit_rank=hit_rank, context=context,
+                hit_rank=hit_rank, context=context, particle_rank=particle_rank,
             )
             return [v * target for v, target in zip(out, targets)]
 
